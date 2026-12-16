@@ -11,7 +11,10 @@ actor IncrementalCaptures {
     private let export: Export
     private let work: ProcessingLane?
     private var pending: Task<Void, Error>?
+    private var prefetchQueue: [URL] = []
+    private var prefetchTasks: [UUID: Task<Void, Never>] = [:]
     private var acceptsStates = true
+    private var acceptsPrefetch = true
     private var admittedCount = 0
     private var buffered: [UIState] = []
     private(set) var completed: [CapturedScreenshot] = []
@@ -55,7 +58,9 @@ actor IncrementalCaptures {
         pending = Task {
             try Task.checkCancellation()
             let callback: @Sendable (Int, URL) async -> Void = { index, url in
-                if ordinal + index == 0 { self.preparedRecognition?.start(fileURL: url, work: work ?? .standalone()) }
+                // Run prepared OCR on its own standalone lane so Vision/ANE cold-start never stalls VideoDecoder on the video's lane.
+                if ordinal + index == 0 { self.preparedRecognition?.start(fileURL: url, work: .standalone()) }
+                else if self.preparedRecognition != nil { await self.enqueuePrefetch(url) }
                 await self.commit(CapturedScreenshot(state: states[index], fileURL: url))
             }
             if let work {
@@ -75,18 +80,65 @@ actor IncrementalCaptures {
             startBufferedExport()
             try await drain()
         }
-        try Task.checkCancellation()
+        // Stop queuing new prefetches and let any in-flight prefetch finish writing into ScreenRecognitionCache
+        // before the catalog pass snapshots cached evidence (preventing duplicate OCR on the same files).
+        acceptsPrefetch = false
+        prefetchQueue.removeAll()
+        let activePrefetches = Array(prefetchTasks.values)
+        prefetchTasks.removeAll()
+        try await withTaskCancellationHandler {
+            for task in activePrefetches { _ = await task.value }
+            try Task.checkCancellation()
+        } onCancel: {
+            for task in activePrefetches { task.cancel() }
+        }
         return completed
     }
 
     func cancelAndDrain() async {
         acceptsStates = false
+        acceptsPrefetch = false
         buffered.removeAll()
-        if let pending {
-            pending.cancel()
-            _ = await pending.result
-        }
+        prefetchQueue.removeAll()
+        let pendingExport = pending
         pending = nil
+        let activePrefetches = Array(prefetchTasks.values)
+        prefetchTasks.removeAll()
+        // Cancel both export and prefetch immediately so export cannot keep committing captures while prefetches unwind.
+        pendingExport?.cancel()
+        for task in activePrefetches { task.cancel() }
+        if let pendingExport { _ = await pendingExport.result }
+        for task in activePrefetches { _ = await task.value }
+    }
+
+    private func enqueuePrefetch(_ url: URL) {
+        guard acceptsPrefetch else { return }
+        prefetchQueue.append(url)
+        startPrefetchWorkersIfNeeded()
+    }
+
+    private func startPrefetchWorkersIfNeeded() {
+        // Run up to 2 concurrent Vision OCR prefetch workers while PNGs stream out (globally capped at 2 by VisionConcurrencyGate).
+        while acceptsPrefetch, prefetchTasks.count < 2, !prefetchQueue.isEmpty {
+            let id = UUID()
+            prefetchTasks[id] = Task.detached(priority: .utility) { [weak self] in
+                while let self, let nextURL = await self.nextPrefetchURL() {
+                    guard !Task.isCancelled else { break }
+                    await ScreenCatalogAnalyzer.prefetchEvidence(fileURL: nextURL)
+                }
+                await self?.finishPrefetch(id)
+            }
+        }
+    }
+
+    private func nextPrefetchURL() -> URL? {
+        guard acceptsPrefetch, !prefetchQueue.isEmpty else { return nil }
+        return prefetchQueue.removeFirst()
+    }
+
+    private func finishPrefetch(_ id: UUID) {
+        prefetchTasks.removeValue(forKey: id)
+        startPrefetchWorkersIfNeeded()
     }
 
     private func drain() async throws {

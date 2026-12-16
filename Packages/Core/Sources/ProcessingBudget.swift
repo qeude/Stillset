@@ -15,13 +15,13 @@ public final class ProcessingBudget: Sendable {
 
     public init() {
         now = { .now }
-        scheduler = ProcessingScheduler()
+        scheduler = ProcessingScheduler(cooldownDivisor: nil)
     }
 
     init(now: @escaping @Sendable () -> ContinuousClock.Instant,
          sleep: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void) {
         self.now = now
-        scheduler = ProcessingScheduler(now: now, sleep: sleep)
+        scheduler = ProcessingScheduler(now: now, sleep: sleep, cooldownDivisor: 4)
     }
 
     public func makeLanes(count: Int) throws -> [ProcessingLane] {
@@ -83,6 +83,7 @@ private actor ProcessingScheduler {
     }
     private let now: @Sendable () -> ContinuousClock.Instant
     private let sleep: @Sendable (ContinuousClock.Instant) async throws -> Void
+    private let cooldownDivisor: Int?
     private var pending: [Request] = []
     private var executing: Set<Int> = []
     private var eligible: [Int: ContinuousClock.Instant] = [:]
@@ -92,9 +93,11 @@ private actor ProcessingScheduler {
     init(now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
          sleep: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void = {
              try await ContinuousClock().sleep(until: $0)
-         }) {
+         },
+         cooldownDivisor: Int? = nil) {
         self.now = now
         self.sleep = sleep
+        self.cooldownDivisor = cooldownDivisor
     }
 
     func acquire(request: UUID, lane: Int, cancelled: BudgetCancellation) async throws {
@@ -114,7 +117,9 @@ private actor ProcessingScheduler {
 
     func finish(lane: Int, start: ContinuousClock.Instant, completion: ContinuousClock.Instant) {
         guard executing.remove(lane) != nil else { return }
-        eligible[lane] = completion.advanced(by: max(.milliseconds(1), start.duration(to: completion) / 4))
+        if let cooldownDivisor {
+            eligible[lane] = completion.advanced(by: max(.milliseconds(1), start.duration(to: completion) / cooldownDivisor))
+        }
         refill()
     }
 

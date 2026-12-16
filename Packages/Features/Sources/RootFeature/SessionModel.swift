@@ -488,6 +488,22 @@ public final class SessionModel {
             catalogTask?.cancel()
             return
         }
+        // Fast path: for a single-video session with no custom test runner, AppModel already ran the exact local catalog.
+        // Evaluate before consuming pendingCatalog (which was queued while imports.isBusy was still true on terminal publication).
+        let shouldEvaluateSnapshot = (pendingCatalog?.snapshot == snapshot && pendingCatalog?.refined != true) || requestedSnapshot != snapshot
+        if !refined, shouldEvaluateSnapshot, catalogRunner == nil, imports.models.count == 1, catalogTask == nil,
+           !snapshot.inputs.isEmpty, snapshot.inputs.allSatisfy({ $0.classification != nil }) {
+            let localClassifications = snapshot.inputs.compactMap(\.classification)
+            if applyCatalog(localClassifications, snapshot: snapshot, refined: false) {
+                pendingCatalog = nil
+                requestedSnapshot = snapshot
+                if refinesAutomatically, refinedMetadata.isEmpty {
+                    pendingCatalog = (snapshot, true)
+                    startPendingCatalog()
+                }
+                return
+            }
+        }
         if let pendingCatalog, pendingCatalog.snapshot == snapshot, !refined {
             startPendingCatalog()
             return

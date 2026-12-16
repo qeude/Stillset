@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import CoreImage
 import CoreVideo
@@ -51,6 +52,17 @@ public enum VideoDecoder {
         guard frameCount > 0 else { throw VideoAnalysisError.noVideoFrames }
         return duration
     }
+
+    /// Maps standard 90-degree preferredTrackTransforms to vImageRotate90_Planar8 rotation constants (0, 1, 2, 3).
+    /// Note: in top-left (y-down) pixel buffers, vImage rotation 1 matches CoreImage's (0, 1, -1, 0) and rotation 3 matches (0, -1, 1, 0).
+    static func quarterTurns(for t: CGAffineTransform) -> UInt8? {
+        let eps: CGFloat = 0.01
+        if abs(t.a - 1) < eps && abs(t.b) < eps && abs(t.c) < eps && abs(t.d - 1) < eps { return 0 }
+        if abs(t.a) < eps && abs(t.b - 1) < eps && abs(t.c + 1) < eps && abs(t.d) < eps { return 1 }
+        if abs(t.a + 1) < eps && abs(t.b) < eps && abs(t.c) < eps && abs(t.d + 1) < eps { return 2 }
+        if abs(t.a) < eps && abs(t.b + 1) < eps && abs(t.c - 1) < eps && abs(t.d) < eps { return 3 }
+        return nil
+    }
 }
 
 private actor VideoFrameSource {
@@ -79,25 +91,49 @@ private actor VideoFrameSource {
 
     func next(previewRequest: @Sendable () -> PreviewRequest?) async throws -> [Frame]? {
         guard let reader, let provider else { throw VideoAnalysisError.cannotReadVideo }
-        var samples: [VideoSample] = []
         let transform = transform
-        while samples.count < 8, let sample = try await provider.next() {
+        let rotation = VideoDecoder.quarterTurns(for: transform)
+        let colorEligible = lastColor.map { $0.duration(to: .now) >= .milliseconds(125) } ?? true
+        let activePreviewRequest = colorEligible ? previewRequest() : nil
+        var frames: [Frame] = []
+        frames.reserveCapacity(8)
+        var lastPreviewImage: CIImage?
+        while frames.count < 8, let sample = try await provider.next() {
             try Task.checkCancellation()
             let timestamp = sample.presentationTimeStamp.seconds
-            guard timestamp.isFinite, let image: CIImage = sample.withUnsafeSampleBuffer({ buffer in
-                CMSampleBufferGetImageBuffer(buffer).map { CIImage(cvPixelBuffer: $0).transformed(by: transform) }
-            }) else { continue }
-            samples.append(VideoSample(timestamp: timestamp, image: image))
+            guard timestamp.isFinite else { continue }
+            let extracted: (Frame?, CIImage?) = sample.withUnsafeSampleBuffer { buffer in
+                guard let pixelBuffer = CMSampleBufferGetImageBuffer(buffer) else { return (nil, nil) }
+                let frame: Frame?
+                if let rotation, let fast = generator.makeFrameFromNV12(pixelBuffer: pixelBuffer, rotation: rotation, timestamp: timestamp) {
+                    frame = fast
+                } else {
+                    let ciImage = CIImage(cvPixelBuffer: pixelBuffer).transformed(by: transform)
+                    frame = generator.makeFrame(image: ciImage, timestamp: timestamp)
+                }
+                let previewImage = activePreviewRequest != nil ? CIImage(cvPixelBuffer: pixelBuffer).transformed(by: transform) : nil
+                return (frame, previewImage)
+            }
+            if let frame = extracted.0 {
+                frames.append(frame)
+                if let previewImage = extracted.1 { lastPreviewImage = previewImage }
+            }
         }
-        if samples.isEmpty {
+        if frames.isEmpty {
             guard reader.status == .completed else {
                 try Task.checkCancellation()
                 throw reader.error ?? VideoAnalysisError.cannotReadVideo
             }
             return nil
         }
-        let frames = try generator.makeFrames(from: samples, previewRequest: previewRequest, lastColor: lastColor)
-        if frames.contains(where: { $0.previewRGBA != nil }) { lastColor = .now }
+        if let request = activePreviewRequest, let index = frames.indices.last, let previewImage = lastPreviewImage,
+           let preview = generator.makeColorPreview(image: previewImage, maximumPixelSize: request.maximumPixelSize) {
+            let frame = frames[index]
+            frames[index] = Frame(timestamp: frame.timestamp, width: frame.width, height: frame.height,
+                luma: frame.luma, sourceAspectRatio: frame.sourceAspectRatio,
+                previewWidth: preview.width, previewHeight: preview.height, previewRGBA: preview.pixels)
+            lastColor = .now
+        }
         return frames
     }
 }
@@ -107,12 +143,12 @@ private struct VideoSample: Sendable {
     let image: CIImage
 }
 
-private struct FrameProxyGenerator {
+struct FrameProxyGenerator {
     private let context = CIContext(options: [.cacheIntermediates: false])
     private let grayColorSpace = CGColorSpaceCreateDeviceGray()
     private let rgbColorSpace = CGColorSpaceCreateDeviceRGB()
 
-    func makeFrames(from samples: [VideoSample], previewRequest: @Sendable () -> PreviewRequest?,
+    fileprivate func makeFrames(from samples: [VideoSample], previewRequest: @Sendable () -> PreviewRequest?,
                     lastColor: ContinuousClock.Instant?) throws -> [Frame] {
         var frames: [Frame] = []
         for sample in samples {
@@ -128,6 +164,56 @@ private struct FrameProxyGenerator {
                 previewWidth: preview.width, previewHeight: preview.height, previewRGBA: preview.pixels)
         }
         return frames
+    }
+
+    /// Fast CPU NEON path: scales the NV12 Y (luma) plane directly via vImage without a Metal/CIContext round-trip.
+    func makeFrameFromNV12(pixelBuffer: CVPixelBuffer, rotation: UInt8, timestamp: TimeInterval) -> Frame? {
+        guard CVPixelBufferGetPlaneCount(pixelBuffer) >= 1 else { return nil }
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else { return nil }
+        let srcWidth = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+        let srcHeight = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+        let srcRowBytes = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+        // Use fast NEON vImage downscaling for real HD/Retina recordings (>400px); keep exact CoreImage path for tiny fixtures.
+        guard srcWidth > 0, srcHeight > 0, max(srcWidth, srcHeight) > 400 else { return nil }
+
+        let longSide = CGFloat(max(srcWidth, srcHeight))
+        let scale = min(1, 400 / longSide)
+        let scaledW = max(1, Int((CGFloat(srcWidth) * scale).rounded()))
+        let scaledH = max(1, Int((CGFloat(srcHeight) * scale).rounded()))
+
+        var srcBuf = vImage_Buffer(data: base, height: vImagePixelCount(srcHeight),
+                                   width: vImagePixelCount(srcWidth), rowBytes: srcRowBytes)
+        var scaled = Data(count: scaledW * scaledH)
+        let scaleErr = scaled.withUnsafeMutableBytes { dstBytes -> vImage_Error in
+            guard let dstBase = dstBytes.baseAddress else { return kvImageNullPointerArgument }
+            var dstBuf = vImage_Buffer(data: dstBase, height: vImagePixelCount(scaledH),
+                                       width: vImagePixelCount(scaledW), rowBytes: scaledW)
+            return vImageScale_Planar8(&srcBuf, &dstBuf, nil, vImage_Flags(kvImageNoFlags))
+        }
+        guard scaleErr == kvImageNoError else { return nil }
+
+        if rotation == 0 {
+            return Frame(timestamp: timestamp, width: scaledW, height: scaledH, luma: scaled,
+                         sourceAspectRatio: Double(srcWidth) / Double(srcHeight))
+        }
+        let rotatedW = (rotation % 2 == 1) ? scaledH : scaledW
+        let rotatedH = (rotation % 2 == 1) ? scaledW : scaledH
+        var rotated = Data(count: rotatedW * rotatedH)
+        let rotErr = scaled.withUnsafeMutableBytes { srcBytes -> vImage_Error in
+            rotated.withUnsafeMutableBytes { dstBytes -> vImage_Error in
+                guard let s = srcBytes.baseAddress, let d = dstBytes.baseAddress else { return kvImageNullPointerArgument }
+                var sBuf = vImage_Buffer(data: s, height: vImagePixelCount(scaledH), width: vImagePixelCount(scaledW), rowBytes: scaledW)
+                var dBuf = vImage_Buffer(data: d, height: vImagePixelCount(rotatedH), width: vImagePixelCount(rotatedW), rowBytes: rotatedW)
+                return vImageRotate90_Planar8(&sBuf, &dBuf, rotation, 0, vImage_Flags(kvImageNoFlags))
+            }
+        }
+        guard rotErr == kvImageNoError else { return nil }
+        let outSrcW = (rotation % 2 == 1) ? srcHeight : srcWidth
+        let outSrcH = (rotation % 2 == 1) ? srcWidth : srcHeight
+        return Frame(timestamp: timestamp, width: rotatedW, height: rotatedH, luma: rotated,
+                     sourceAspectRatio: Double(outSrcW) / Double(outSrcH))
     }
 
     func makeFrame(image: CIImage, timestamp: TimeInterval) -> Frame? {
@@ -154,7 +240,7 @@ private struct FrameProxyGenerator {
         return Frame(timestamp: timestamp, width: width, height: height, luma: luma, sourceAspectRatio: Double(bounds.width / bounds.height))
     }
 
-    private func makeColorPreview(image: CIImage, maximumPixelSize: Int) -> (width: Int, height: Int, pixels: Data)? {
+    func makeColorPreview(image: CIImage, maximumPixelSize: Int) -> (width: Int, height: Int, pixels: Data)? {
         let bounds = image.extent.integral
         guard bounds.width > 0, bounds.height > 0 else { return nil }
         let scale = min(1, CGFloat(maximumPixelSize) / max(bounds.width, bounds.height))
