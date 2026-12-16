@@ -25,7 +25,10 @@ struct StillsetApp: App {
         WindowGroup {
             StillsetRootView(session: session, openVideos: openVideos, replaceVideos: replaceVideos, cancelSingleVideo: cancelSingleVideo)
                 .frame(minWidth: 820, minHeight: 620)
-                .task { await diagnostics.prepare() }
+                .task {
+                    await diagnostics.prepare()
+                    Task.detached(priority: .utility) { await ScreenCatalogAnalyzer.prewarmVision() }
+                }
         }
         .windowStyle(.hiddenTitleBar)
         .commands {

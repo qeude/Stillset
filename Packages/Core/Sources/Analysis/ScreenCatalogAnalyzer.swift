@@ -37,19 +37,19 @@ actor ScreenRecognitionCache {
     static let shared = ScreenRecognitionCache()
     private let maximumEntries = 128
     private let maximumBytes = 16 * 1024 * 1024
-    private var values: [SHA256.Digest: ScreenVisionFallback.Recognition] = [:]
+    private var values: [SHA256.Digest: ScreenCatalogAnalyzer.Evidence] = [:]
     private var order: [SHA256.Digest] = []
     private var byteCount = 0
 
-    func values(for digests: [SHA256.Digest]) -> [SHA256.Digest: ScreenVisionFallback.Recognition] {
+    func values(for digests: [SHA256.Digest]) -> [SHA256.Digest: ScreenCatalogAnalyzer.Evidence] {
         Dictionary(uniqueKeysWithValues: Set(digests).compactMap { digest in
             values[digest].map { (digest, $0) }
         })
     }
 
-    func insert(_ recognition: ScreenVisionFallback.Recognition, for digest: SHA256.Digest) {
-        guard values[digest] == nil else { return }
-        let size = Self.estimatedSize(recognition)
+    func insert(_ evidence: ScreenCatalogAnalyzer.Evidence, for digest: SHA256.Digest) {
+        guard values[digest] == nil, evidence.recognition != nil else { return }
+        let size = Self.estimatedSize(evidence)
         guard size <= maximumBytes else { return }
         while order.count >= maximumEntries || byteCount + size > maximumBytes {
             let removed = order.removeFirst()
@@ -58,14 +58,20 @@ actor ScreenRecognitionCache {
             }
         }
         order.append(digest)
-        values[digest] = recognition
+        values[digest] = evidence
         byteCount += size
     }
 
-    private static func estimatedSize(_ recognition: ScreenVisionFallback.Recognition) -> Int {
-        recognition.pixels.count + (recognition.title?.utf8.count ?? 0)
-            + (recognition.pickerName?.utf8.count ?? 0)
-            + recognition.lines.reduce(0) { $0 + $1.rowPixels.count + $1.text.utf8.count + 128 }
+    private static func estimatedSize(_ evidence: ScreenCatalogAnalyzer.Evidence) -> Int {
+        let recognitionSize: Int
+        if let recognition = evidence.recognition {
+            recognitionSize = recognition.pixels.count + (recognition.title?.utf8.count ?? 0)
+                + (recognition.pickerName?.utf8.count ?? 0)
+                + recognition.lines.reduce(0) { $0 + $1.rowPixels.count + $1.text.utf8.count + 128 }
+        } else {
+            recognitionSize = 0
+        }
+        return evidence.comparisonPixels.count + recognitionSize
     }
 }
 
@@ -91,16 +97,95 @@ public actor ScreenCatalogAnalyzer {
     typealias Thumbnail = @Sendable (Data) throws -> CGImage
     typealias Recognition = @Sendable (Data, CGImage) async throws -> ScreenVisionFallback.Recognition
 
-    nonisolated static func extractEvidence(_ data: Data, thumbnail: Thumbnail, recognize: Recognition) async throws -> Evidence {
-        try Task.checkCancellation()
-        let image = try thumbnail(data)
-        let pixels = try comparisonPixels(image)
-        do {
-            let recognition = try await recognize(data, image)
+    /// Global bounded concurrency gate for Vision OCR so catalog workers, prepared OCR, and background prefetch
+    /// never exceed 2 concurrent Vision/ANE extractions process-wide.
+    private actor VisionConcurrencyGate {
+        static let shared = VisionConcurrencyGate(limit: 2)
+        private let limit: Int
+        private var active = 0
+        private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+
+        init(limit: Int) { self.limit = limit }
+
+        func withPermit<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
+            try await acquire()
+            defer { release() }
+            return try await operation()
+        }
+
+        private func acquire() async throws {
             try Task.checkCancellation()
-            return Evidence(comparisonPixels: pixels, recognition: recognition)
-        } catch is CancellationError { throw CancellationError() }
-        catch { return Evidence(comparisonPixels: pixels, recognition: nil, recognitionFailure: .classify(error)) }
+            if active < limit {
+                active += 1
+                return
+            }
+            let id = UUID()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    if active < limit {
+                        active += 1
+                        continuation.resume()
+                    } else {
+                        waiters.append((id, continuation))
+                    }
+                }
+            } onCancel: {
+                Task { await self.cancelWaiter(id) }
+            }
+        }
+
+        private func cancelWaiter(_ id: UUID) {
+            guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+            let waiter = waiters.remove(at: index)
+            waiter.continuation.resume(throwing: CancellationError())
+        }
+
+        private func release() {
+            if !waiters.isEmpty {
+                let next = waiters.removeFirst()
+                next.continuation.resume()
+            } else {
+                active = max(0, active - 1)
+            }
+        }
+    }
+
+    nonisolated static func extractEvidence(_ data: Data, thumbnail: Thumbnail, recognize: Recognition) async throws -> Evidence {
+        try await VisionConcurrencyGate.shared.withPermit {
+            try Task.checkCancellation()
+            let image = try thumbnail(data)
+            let pixels = try comparisonPixels(image)
+            do {
+                let recognition = try await recognize(data, image)
+                try Task.checkCancellation()
+                return Evidence(comparisonPixels: pixels, recognition: recognition)
+            } catch is CancellationError { throw CancellationError() }
+            catch { return Evidence(comparisonPixels: pixels, recognition: nil, recognitionFailure: .classify(error)) }
+        }
+    }
+
+    /// Prewarms Vision OCR / ANE pipelines on app launch so the first dropped video does not pay cold-start compilation.
+    public nonisolated static func prewarmVision() async {
+        guard let ctx = CGContext(data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
+              let image = ctx.makeImage() else { return }
+        _ = try? await VisionConcurrencyGate.shared.withPermit {
+            try await ScreenVisionFallback.recognize(image)
+        }
+    }
+
+    /// Warms the shared recognition cache for an exported PNG while decoding/export continues.
+    public nonisolated static func prefetchEvidence(fileURL: URL) async {
+        guard !Task.isCancelled else { return }
+        guard let data = try? Data(contentsOf: fileURL) else { return }
+        let digest = SHA256.hash(data: data)
+        if await ScreenRecognitionCache.shared.values(for: [digest])[digest] != nil { return }
+        guard let evidence = try? await extractEvidence(
+            data,
+            thumbnail: Self.proxyImage,
+            recognize: { _, image in try await ScreenVisionFallback.recognize(image) }
+        ), !Task.isCancelled, evidence.recognition != nil else { return }
+        await ScreenRecognitionCache.shared.insert(evidence, for: digest)
     }
 
     /// One import's first PNG recognition. Cancellation is terminal, including before start.
@@ -249,17 +334,25 @@ public actor ScreenCatalogAnalyzer {
         var firstByDigest: [SHA256.Digest: Int] = [:]
         var sources: [Int] = []
         var failures: Set<Int> = []
-        for (index, url) in fileURLs.enumerated() {
+        for start in stride(from: 0, to: fileURLs.count, by: 16) {
             try Task.checkCancellation()
-            let digest = try await work.perform {
-                (try? Data(contentsOf: url)).map { SHA256.hash(data: $0) }
+            let end = min(start + 16, fileURLs.count)
+            let batchURLs = Array(fileURLs[start..<end])
+            let batchDigests = try await work.perform {
+                try batchURLs.map { url -> SHA256.Digest? in
+                    try Task.checkCancellation()
+                    return (try? Data(contentsOf: url)).map { SHA256.hash(data: $0) }
+                }
             }
-            if index == 0 { firstDigest = digest }
-            if let digest { digests.append(digest) } else { failures.insert(index) }
-            let source = digest.flatMap { firstByDigest[$0] } ?? index
-            fileDigests.append(digest)
-            sources.append(source)
-            if let digest, source == index { firstByDigest[digest] = index }
+            for (offset, digest) in batchDigests.enumerated() {
+                let index = start + offset
+                if index == 0 { firstDigest = digest }
+                if let digest { digests.append(digest) } else { failures.insert(index) }
+                let source = digest.flatMap { firstByDigest[$0] } ?? index
+                fileDigests.append(digest)
+                sources.append(source)
+                if let digest, source == index { firstByDigest[digest] = index }
+            }
         }
         let matchesPrevious = digests.count == fileURLs.count && digests == previousDigests
             && useContextualNaming == previousContextualNaming
@@ -281,7 +374,7 @@ public actor ScreenCatalogAnalyzer {
             var stateSources = sources
             var recognition: [Int: ScreenVisionFallback.Recognition] = [:]
             let pendingOCR = fileURLs.indices.filter { sources[$0] == $0 }
-            let cachedRecognitions = await recognitionCache.values(for: fileDigests.compactMap { $0 })
+            let sharedEvidence = await recognitionCache.values(for: fileDigests.compactMap { $0 })
             let recognitionOperation = recognitionOperation
             let recognitionCache = recognitionCache
             let cachedEvidence = completeEvidence
@@ -290,18 +383,32 @@ public actor ScreenCatalogAnalyzer {
             let thumbnail = thumbnail
             // Prepared OCR owns its lane already; finish other evidence before waiting for it.
             let readingOrder = preparedTask == nil ? pendingOCR : pendingOCR.filter { $0 != 0 } + pendingOCR.filter { $0 == 0 }
-            if useFoundationModels { ScreenSemanticNamer.prewarm() }
             await diagnostics?.stage(.recognition)
-            let readings = try await Self.orderedMap(readingOrder, work: work, operation: { index -> (Int, Evidence?) in
+            // Skip ProcessingLane cooldowns for in-memory cache hits; only uncached extractions acquire the lane.
+            var cachedReadings: [(Int, Evidence?)] = []
+            var uncachedOrder: [Int] = []
+            for index in readingOrder {
+                if let digest = fileDigests[index], let evidence = cachedEvidence[digest] ?? sharedEvidence[digest] {
+                    if cachedEvidence[digest] == nil { remember(evidence, for: digest) }
+                    cachedReadings.append((index, evidence))
+                } else {
+                    uncachedOrder.append(index)
+                }
+            }
+            // Only prewarm while Vision OCR is actually running; otherwise prewarm queues in front of the first real request.
+            if useFoundationModels, !uncachedOrder.isEmpty { ScreenSemanticNamer.prewarm() }
+            let cachedCount = cachedReadings.count
+            if cachedCount > 0 {
+                try await onProgress(Double(cachedCount) / Double(max(1, pendingOCR.count)) * 0.1, String(localized: "Reading screens with Vision", bundle: .module))
+            }
+            let extractOne: @Sendable (Int) async throws -> (Int, Evidence?) = { index in
                 do {
-                    if let digest = fileDigests[index], let evidence = cachedEvidence[digest] { return (index, evidence) }
                     let evidence: Evidence
                     if index == 0, let preparedTask { evidence = try await preparedTask.value }
                     else {
                         let data = try Data(contentsOf: fileURLs[index])
                         guard SHA256.hash(data: data) == fileDigests[index] else { throw CocoaError(.fileReadUnknown) }
                         let recognition: Recognition = { data, image in
-                            if let digest = fileDigests[index], let cached = cachedRecognitions[digest] { return cached }
                             if let recognitionOperation { return try await recognitionOperation(fileURLs[index]) }
                             return try await recognize(data, image)
                         }
@@ -310,8 +417,8 @@ public actor ScreenCatalogAnalyzer {
                     try Task.checkCancellation()
                     if let digest = fileDigests[index] {
                         await self.remember(evidence, for: digest)
-                        if let value = evidence.recognition, value.title != nil, !value.lines.isEmpty {
-                            await recognitionCache.insert(value, for: digest)
+                        if evidence.recognition != nil {
+                            await recognitionCache.insert(evidence, for: digest)
                         }
                     }
                     return (index, evidence)
@@ -321,9 +428,47 @@ public actor ScreenCatalogAnalyzer {
                     await diagnostics?.issue(.classify(error), at: .recognition)
                     return (index, nil)
                 }
-            }) { count in
-                try await onProgress(Double(count) / Double(pendingOCR.count) * 0.1, String(localized: "Reading screens with Vision", bundle: .module))
             }
+            // Keep at most 2 concurrent extractions total (1 here when preparedTask already occupies a slot).
+            // Process in chunks of 8 inside work.perform to avoid paying a ProcessingLane cooldown on every single image.
+            var uncachedReadings: [(Int, Evidence?)] = []
+            uncachedReadings.reserveCapacity(uncachedOrder.count)
+            let workerLimit = preparedTask == nil ? 2 : 1
+            for start in stride(from: 0, to: uncachedOrder.count, by: 8) {
+                try Task.checkCancellation()
+                let chunk = Array(uncachedOrder[start..<min(start + 8, uncachedOrder.count)])
+                let chunkResults = try await work.perform {
+                    if workerLimit == 1 || chunk.count <= 1 {
+                        var out: [(Int, Evidence?)] = []
+                        out.reserveCapacity(chunk.count)
+                        for index in chunk {
+                            try Task.checkCancellation()
+                            out.append(try await extractOne(index))
+                        }
+                        return out
+                    }
+                    return try await withThrowingTaskGroup(of: (Int, Evidence?).self) { group in
+                        var next = 0
+                        for _ in 0..<min(workerLimit, chunk.count) {
+                            let idx = chunk[next]; next += 1
+                            group.addTask { try await extractOne(idx) }
+                        }
+                        var out: [(Int, Evidence?)] = []
+                        out.reserveCapacity(chunk.count)
+                        while let result = try await group.next() {
+                            out.append(result)
+                            if next < chunk.count {
+                                let idx = chunk[next]; next += 1
+                                group.addTask { try await extractOne(idx) }
+                            }
+                        }
+                        return out
+                    }
+                }
+                uncachedReadings.append(contentsOf: chunkResults)
+                try await onProgress(Double(cachedCount + uncachedReadings.count) / Double(max(1, pendingOCR.count)) * 0.1, String(localized: "Reading screens with Vision", bundle: .module))
+            }
+            let readings = cachedReadings + uncachedReadings
             var samples = [[UInt8]?](repeating: nil, count: fileURLs.count)
             for (index, evidence) in readings {
                 if let failure = evidence?.recognitionFailure { await diagnostics?.issue(failure, at: .recognition) }
@@ -343,56 +488,61 @@ public actor ScreenCatalogAnalyzer {
             var representatives: [Int] = []
             // Nearest earlier representatives in distance order. `visionSame` means local evidence already proved the state.
             let candidates: @Sendable (Int, [Int]) async throws -> (ordered: [(candidate: Int, visionSame: Bool)], resolved: Int, reasons: [String]) = { index, known in
-                var distances: [(Int, Double)] = []
+                guard !known.isEmpty else { return ([], 0, []) }
                 let currentPixels = frozenSamples[index]
                 let currentRecognition = frozenRecognition[index]
-                for start in stride(from: 0, to: known.count, by: 256) {
-                    let chunk = known[start..<min(start + 256, known.count)].map {
-                        ($0, frozenSamples[$0], frozenRecognition[$0])
+                let useModel = useFoundationModels && ScreenSemanticNamer.isAvailable
+                return try await work.perform {
+                    var distances: [(Int, Double)] = []
+                    distances.reserveCapacity(min(known.count, 16))
+                    for previous in known {
+                        try Task.checkCancellation()
+                        guard let distance = Self.candidateDistance(pixels: currentPixels, otherPixels: frozenSamples[previous]) else { continue }
+                        if let currentRecognition, let other = frozenRecognition[previous], currentRecognition.clearlyDiffers(from: other) { continue }
+                        distances.append((previous, distance))
                     }
-                    let matches = try await work.perform {
-                        chunk.compactMap { previous, pixels, other -> (Int, Double)? in
-                            guard let distance = Self.candidateDistance(pixels: currentPixels, otherPixels: pixels) else { return nil }
-                            if let currentRecognition, let other, currentRecognition.clearlyDiffers(from: other) { return nil }
-                            return (previous, distance)
-                        }
-                    }
-                    distances.append(contentsOf: matches)
-                }
-                let unsorted = distances
-                let threeNearestRepresentatives = try await work.perform {
-                    Array(unsorted.sorted { $0.1 == $1.1 ? $0.0 < $1.0 : $0.1 < $1.1 }.prefix(3))
-                }
-                var ordered: [(candidate: Int, visionSame: Bool)] = []
-                var resolved = 0
-                var reasons: [String] = []
-                for (previous, _) in threeNearestRepresentatives {
-                    if let current = frozenRecognition[index], let other = frozenRecognition[previous] {
-                        let evidence = try await work.perform { current.sameState(as: other) }
-                        if let same = evidence {
-                            resolved += 1
-                            if same { ordered.append((previous, true)); break }
+                    let threeNearestRepresentatives = distances.sorted { $0.1 == $1.1 ? $0.0 < $1.0 : $0.1 < $1.1 }.prefix(3)
+                    var ordered: [(candidate: Int, visionSame: Bool)] = []
+                    var resolved = 0
+                    var reasons: [String] = []
+                    for (previous, _) in threeNearestRepresentatives {
+                        try Task.checkCancellation()
+                        if let current = currentRecognition, let other = frozenRecognition[previous] {
+                            if let same = current.sameState(as: other) {
+                                resolved += 1
+                                if same { ordered.append((previous, true)); break }
+                                continue
+                            }
+                            reasons.append(current.ambiguity(with: other))
+                            // Unproven is a distinct state, except a near miss: the same page whose animated chrome defeats pixels and OCR.
+                            // Same header, same text at the same places and pixels that differ only by a few pixels of scroll.
+                            if current.hasComparableTitle(with: other), current.hasSameContentText(as: other) {
+                                try Task.checkCancellation()
+                                let microScrolled: Bool
+                                do {
+                                    microScrolled = try Self.sameAfterMicroScroll(fileURLs[index], fileURLs[previous])
+                                } catch is CancellationError {
+                                    throw CancellationError()
+                                } catch {
+                                    microScrolled = false
+                                }
+                                if microScrolled {
+                                    resolved += 1
+                                    ordered.append((previous, true))
+                                    break
+                                }
+                            }
+                            if current.isNearMiss(of: other), useModel {
+                                ordered.append((previous, false))
+                            }
                             continue
                         }
-                        reasons.append(current.ambiguity(with: other))
-                        // Unproven is a distinct state, except a near miss: the same page whose animated chrome defeats pixels and OCR.
-                        // Same header, same text at the same places and pixels that differ only by a few pixels of scroll.
-                        if current.hasComparableTitle(with: other), current.hasSameContentText(as: other),
-                           try await work.perform({ (try? Self.sameAfterMicroScroll(fileURLs[index], fileURLs[previous])) ?? false }) {
-                            resolved += 1
-                            ordered.append((previous, true))
-                            break
-                        }
-                        if current.isNearMiss(of: other), useFoundationModels, ScreenSemanticNamer.isAvailable {
-                            ordered.append((previous, false))
-                        }
-                        continue
+                        // Without Vision evidence the model is the only judge left.
+                        reasons.append("noRecognition")
+                        if useModel { ordered.append((previous, false)) }
                     }
-                    // Without Vision evidence the model is the only judge left.
-                    reasons.append("noRecognition")
-                    if useFoundationModels && ScreenSemanticNamer.isAvailable { ordered.append((previous, false)) }
+                    return (ordered, resolved, reasons)
                 }
-                return (ordered, resolved, reasons)
             }
             let nonDuplicates = fileURLs.indices.filter { sources[$0] == $0 }
             for index in fileURLs.indices {
@@ -470,18 +620,26 @@ public actor ScreenCatalogAnalyzer {
             }
             contextual = names.allSatisfy { $0.error == nil && !$0.usedVision }
             visionNames = names.filter(\.usedVision).count
-            var known: [String] = []
+            var knownKeys: [String: (id: Int, canonicalName: String)] = [:]
+            var nextScreenID = 1
             for index in fileURLs.indices {
                 try Task.checkCancellation()
                 let source = stateSources[index]
                 if source != index {
                     labels[index] = labels[source]
                 } else {
-                    let name = names[index].name
+                    let rawName = names[index].name
                     if names[index].error == nil { savedNames[index] = names[index] }
-                    let screen = known.firstIndex(of: name) ?? known.count
-                    if screen == known.count { known.append(name) }
-                    labels[index] = ScreenClassification(screenID: screen + 1, name: name, stateID: source + 1)
+                    let key = Self.canonicalGroupKey(rawName)
+                    let group: (id: Int, canonicalName: String)
+                    if let existing = knownKeys[key] {
+                        group = existing
+                    } else {
+                        group = (nextScreenID, rawName)
+                        knownKeys[key] = group
+                        nextScreenID += 1
+                    }
+                    labels[index] = ScreenClassification(screenID: group.id, name: group.canonicalName, stateID: source + 1)
                 }
                 if let error = names[index].error {
                     failures.insert(index)
@@ -543,10 +701,23 @@ public actor ScreenCatalogAnalyzer {
         return results
     }
 
+    nonisolated static func canonicalGroupKey(_ name: String) -> String {
+        let folded = name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+        let cleaned = folded.split { !$0.isLetter && !$0.isNumber }.joined(separator: " ")
+        return cleaned.isEmpty ? folded.trimmingCharacters(in: .whitespacesAndNewlines) : cleaned
+    }
+
     nonisolated static func candidateDistance(pixels: [UInt8]?, otherPixels: [UInt8]?) -> Double? {
         guard let pixels, let otherPixels, !pixels.isEmpty, pixels.count == otherPixels.count else { return nil }
-        let distance = zip(pixels, otherPixels).reduce(0.0) { $0 + abs(Double($1.0) - Double($1.1)) } / Double(pixels.count)
-        return distance <= 8 ? distance : nil
+        let total = pixels.withUnsafeBufferPointer { p in
+            otherPixels.withUnsafeBufferPointer { q in
+                var sum = 0
+                for i in 0..<p.count { sum += abs(Int(p[i]) - Int(q[i])) }
+                return sum
+            }
+        }
+        let distance = Double(total) / Double(pixels.count)
+        return distance <= 12 ? distance : nil
     }
 
     /// True when every horizontal strip of the content area matches the other image after a vertical offset of a few pixels.
@@ -558,9 +729,12 @@ public actor ScreenCatalogAnalyzer {
         let strip = 64, reach = 8, margin = 8, block = 16
         // The top holds the status bar and the bottom the tab bar and mini player, which animate on their own.
         let top = Int(Double(height) * 0.06), bottom = Int(Double(height) * 0.82)
+        // A sticky navigation bar sits in the upper 20%; blocks there may remain fixed (shift = 0) while content below scrolls.
+        let stickyHeaderBottom = Int(Double(height) * 0.20)
         guard bottom - top >= strip * 4, width > margin * 2 + block else { return false }
         return a.pixels.withUnsafeBufferPointer { p in
             b.pixels.withUnsafeBufferPointer { q in
+                let maxBlockSum = 24 * block * block
                 for y in stride(from: top, to: bottom - strip, by: strip) {
                     var bestShift = 0, bestTotal = Int.max
                     for shift in -reach...reach where y + shift >= 0 && y + shift + strip <= height {
@@ -578,7 +752,18 @@ public actor ScreenCatalogAnalyzer {
                                 let ra = (y + row) * width, rb = (y + bestShift + row) * width
                                 for x in bx..<(bx + block) { sum += abs(Int(p[ra + x]) - Int(q[rb + x])) }
                             }
-                            if sum > 24 * block * block { return false }
+                            if sum > maxBlockSum {
+                                // Allow fixed sticky-header blocks in the upper 20% to match at zero shift.
+                                if bestShift != 0 && y + by < stickyHeaderBottom {
+                                    var zeroSum = 0
+                                    for row in by..<(by + block) {
+                                        let ra = (y + row) * width
+                                        for x in bx..<(bx + block) { zeroSum += abs(Int(p[ra + x]) - Int(q[ra + x])) }
+                                    }
+                                    if zeroSum <= maxBlockSum { continue }
+                                }
+                                return false
+                            }
                         }
                     }
                 }
@@ -588,8 +773,8 @@ public actor ScreenCatalogAnalyzer {
     }
 
     private nonisolated static func grayscale(_ url: URL) throws -> (pixels: [UInt8], width: Int, height: Int) {
-        // Bounded so a huge screenshot cannot exhaust memory; the strip thresholds are tuned for phone-sized pixels.
-        let image = try boundedImage(Data(contentsOf: url), maxPixelSize: 3000)
+        // Bounded to 800px so high-DPI phone screenshots match fast (~14x fewer pixels than 3000px) while keeping 400x800 fixtures exact.
+        let image = try boundedImage(Data(contentsOf: url), maxPixelSize: 800)
         let width = image.width, height = image.height
         var pixels = [UInt8](repeating: 0, count: width * height)
         try pixels.withUnsafeMutableBytes { bytes in
@@ -629,6 +814,10 @@ public actor ScreenCatalogAnalyzer {
 
     nonisolated static func proxyImage(_ data: Data) throws -> CGImage {
         try boundedImage(data, maxPixelSize: 800)
+    }
+
+    nonisolated static func modelImage(_ url: URL) throws -> CGImage {
+        try boundedImage(Data(contentsOf: url), maxPixelSize: 512)
     }
 
     nonisolated static func boundedImage(_ data: Data, maxPixelSize: Int) throws -> CGImage {
