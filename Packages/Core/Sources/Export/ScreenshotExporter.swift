@@ -134,7 +134,8 @@ public enum ScreenshotExporter {
         return try await withTaskCancellationHandler {
             var outputURLs: [URL] = []
             outputURLs.reserveCapacity(states.count)
-            let times = states.map { CMTime(seconds: $0.representativeTimestamp, preferredTimescale: 600) }
+            let timescale = try await asset.loadTracks(withMediaType: .video).first?.load(.naturalTimeScale) ?? 600
+            let times = states.map { extractionTime(for: $0.representativeTimestamp, timescale: timescale) }
             for start in stride(from: 0, to: states.count, by: 4) {
                 try Task.checkCancellation()
                 let indices = Array(start..<min(start + 4, states.count))
@@ -187,6 +188,12 @@ public enum ScreenshotExporter {
             try Task.checkCancellation()
             return outputURLs
         } onCancel: { generator.withLock { $0.cancelAllCGImageGeneration() } }
+    }
+
+    /// Restores the frame's exact time. Rounding below it returns the previous frame, and a time inside the frame
+    /// makes AVAssetImageGenerator fail with "Cannot Decode" when a batch requests that frame twice.
+    static func extractionTime(for timestamp: TimeInterval, timescale: CMTimeScale) -> CMTime {
+        CMTime(value: CMTimeValue((timestamp * Double(timescale)).rounded()), timescale: timescale)
     }
 
     static func writePNG(_ image: CGImage, to url: URL) async throws {

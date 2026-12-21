@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreMedia
 import Foundation
 import ImageIO
 import Testing
@@ -120,6 +121,16 @@ struct IncrementalExportTests {
             try await AnalysisPipeline.run(url: video, onProgress: { _ in }, onDetectedScreens: { _ in
                 throw CocoaError(.fileWriteNoPermission)
             })
+        }
+    }
+
+    /// An extraction time before a frame's timestamp returns the previous frame.
+    @Test func extractionTimeIsTheSelectedFrameTimestamp() {
+        for timescale in [600, 1_000, 60_000, 90_000, 1_000_000_000] as [CMTimeScale] {
+            for index in 0..<2_000 {
+                let frame = CMTime(value: Int64((Double(index) * 1001 / 60_000 * Double(timescale)).rounded()), timescale: timescale)
+                #expect(ScreenshotExporter.extractionTime(for: frame.seconds, timescale: timescale) == frame)
+            }
         }
     }
 

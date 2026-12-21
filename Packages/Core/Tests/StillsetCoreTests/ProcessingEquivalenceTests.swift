@@ -1,3 +1,4 @@
+import AVFoundation
 import CryptoKit
 import Foundation
 import ImageIO
@@ -28,13 +29,23 @@ struct ProcessingEquivalenceTests {
             onScreenshot: { await streamed.append($0, $1) })
         #expect(await streamed.indices == Array(0..<5))
         #expect(await streamed.urls == files)
-        let pixels = try files.map { file -> PixelEvidence in
+        // Compare with the original frames themselves: digests of decoded pixels change with macOS color conversion.
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: fixture))
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        var originals: [Data] = []
+        for (file, state) in zip(files, result.states) {
             let source = try #require(CGImageSourceCreateWithURL(file as CFURL, nil))
-            let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
-            let bytes = try #require(image.dataProvider?.data)
-            return PixelEvidence(height: image.height, pixels: digest(bytes as Data), width: image.width)
+            let exported = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            let time = CMTime(value: Int64((state.representativeTimestamp * 10).rounded()), timescale: 10)
+            let original = try await generator.image(at: time).image
+            #expect(exported.width == 128 && exported.height == 192)
+            let pixels = try rgba(original)
+            #expect(try rgba(exported) == pixels)
+            originals.append(pixels)
         }
-        #expect(pixels == expected.pngs)
+        // The return to the home screen repeats the first capture; every other state differs.
+        #expect(Set(originals.dropLast()).count == 4)
         let demanded = WorkflowCollector()
         let withColor = try await AnalysisPipeline.run(url: fixture, onProgress: { _ in },
             onAnalyzedFrames: { await demanded.frames($0) }, onDetectedScreens: { await demanded.states($0) })
@@ -48,7 +59,6 @@ struct ProcessingEquivalenceTests {
 private struct WorkflowEvidence: Decodable {
     let duration: Double
     let frames: [ProxyEvidence]
-    let pngs: [PixelEvidence]
     let states: [StateEvidence]
 }
 private struct ProxyEvidence: Decodable, Equatable, Sendable {
@@ -56,11 +66,6 @@ private struct ProxyEvidence: Decodable, Equatable, Sendable {
     let luma: String
     let time: String
     let width: String
-}
-private struct PixelEvidence: Decodable, Equatable {
-    let height: Int
-    let pixels: String
-    let width: Int
 }
 private struct StateEvidence: Decodable, Equatable {
     let end: Double
@@ -73,6 +78,17 @@ private struct StateEvidence: Decodable, Equatable {
         start = state.interval.lowerBound
         timestamp = state.representativeTimestamp
     }
+}
+private func rgba(_ image: CGImage) throws -> Data {
+    let sRGB = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+    var pixels = Data(count: image.width * image.height * 4)
+    try pixels.withUnsafeMutableBytes { bytes in
+        let context = try #require(CGContext(data: bytes.baseAddress, width: image.width, height: image.height, bitsPerComponent: 8,
+            bytesPerRow: image.width * 4, space: sRGB,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+    }
+    return pixels
 }
 private func digest(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
 private actor WorkflowCollector {

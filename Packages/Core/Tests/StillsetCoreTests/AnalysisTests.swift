@@ -86,6 +86,23 @@ struct AnalysisTests {
         #expect(!candidate.isConfirmed)
     }
 
+    @Test(arguments: [0.08, 0.10, 0.12]) func shortScrollStopsAreRetained(pause: Double) {
+        var detector = StableStateDetector()
+        var candidates: [StateCandidate] = []
+        let cycle = 0.3 + pause
+        for index in 0..<Int(5 * cycle * 60) {
+            let time = Double(index) / 60
+            let stop = floor(time / cycle)
+            let offset = Int(stop * 180 + min(time - stop * cycle, 0.3) * 600)
+            var luma = Data(count: 120 * 240)
+            for y in 0..<240 { for x in 0..<120 { luma[y * 120 + x] = ((y + offset) / 9 + x / 11) % 3 == 0 ? 30 : 220 } }
+            if let candidate = detector.consume(Frame(timestamp: time, width: 120, height: 240, luma: luma)) { candidates.append(candidate) }
+        }
+        if let final = detector.finish() { candidates.append(final) }
+        // The recording may end before the fifth stop reaches the minimum duration.
+        #expect((4...5).contains(candidates.count))
+    }
+
     @Test func representativeSelectionPrefersSharpStableContent() {
         let selector = RepresentativeFrameSelector()
         let stable = MotionSample(timestamp: 1, globalEnergy: 0, movingAreaRatio: 0, regionalEnergy: [])
