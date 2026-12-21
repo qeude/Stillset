@@ -27,7 +27,10 @@ public struct StableStateDetector: Sendable {
         let previousFrame = recentFrames.last
         let sample = motionAnalyzer.sample(current: frame, previous: previousFrame)
         let isMoving = StabilityAnalyzer.isMoving(sample)
-        if isMoving { recentFrames.removeAll(keepingCapacity: true) }
+        if isMoving {
+            recentFrames.removeAll(keepingCapacity: true)
+            slowMotionStart = nil
+        }
         recentFrames.append(frame)
         while recentFrames.count > 1, frame.timestamp - recentFrames[1].timestamp + 0.000_001 >= slowMotionWindow {
             recentFrames.removeFirst()

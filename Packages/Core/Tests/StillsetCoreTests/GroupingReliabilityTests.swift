@@ -271,6 +271,24 @@ struct GroupingReliabilityTests {
         #expect(Set(pages.map { Int($0) / 80 }).count == 3)
     }
 
+    @Test func longSlowMotionDoesNotExcuseTheNextTransition() {
+        var detector = StableStateDetector()
+        var captured: [StateCandidate] = []
+        for index in 0..<220 {
+            let luma: UInt8 = switch index {
+            case ..<150: UInt8(20 + index / 2) // 2.5 s slow change
+            case ..<180: UInt8(150 + (index - 150) * 2) // fast cut, then a 0.5 s slow transition
+            default: 210
+            }
+            let frame = Frame(timestamp: Double(index) / 60, width: 120, height: 180, luma: Data(repeating: luma, count: 120 * 180))
+            if let candidate = detector.consume(frame) { captured.append(candidate) }
+        }
+        if let final = detector.finish() { captured.append(final) }
+        // The transition runs from 2.5 s to 3 s; only the screen after it is a pause.
+        #expect(!captured.contains { (2.5..<3).contains($0.interval.lowerBound) })
+        #expect(captured.last?.frame.luma.first == 210)
+    }
+
     @Test func fastPNGPreservesDisplayP3ColorProfileAndDecodedSRGBColors() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
