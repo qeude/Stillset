@@ -93,7 +93,7 @@ public struct MotionAnalyzer: Sendable {
         return MotionSample(timestamp: current.timestamp, globalEnergy: globalEnergy, movingAreaRatio: movingAreaRatio, regionalEnergy: regionalEnergy)
     }
 
-    /// Measures cumulative drift between `current` and an earlier `anchor` frame without mutating dynamic-region state.
+    /// Measures the change since an earlier `anchor` frame without mutating dynamic-region state.
     /// Catches slow finger drags and spring-animation tails whose frame-to-frame delta stays below the per-frame threshold.
     public func drift(current: Frame, anchor: Frame) -> MotionSample {
         guard current.width == anchor.width,
@@ -159,8 +159,8 @@ public enum StabilityAnalyzer {
         sample.movingAreaRatio >= 0.14 || sample.globalEnergy >= 0.10
     }
 
-    /// Stricter cumulative-drift check for slow drags and dark-mode crossfades relative to the pause anchor.
-    public static func isDrifting(_ sample: MotionSample) -> Bool {
-        sample.movingAreaRatio >= 0.08 || sample.globalEnergy >= 0.015
+    /// Motion over a longer window. Movement within 30% of the screen is a localized animation, as in `MotionAnalyzer.sample`.
+    public static func isSlowlyMoving(_ sample: MotionSample) -> Bool {
+        sample.movingAreaRatio > 0.30 || sample.globalEnergy >= 0.015
     }
 }

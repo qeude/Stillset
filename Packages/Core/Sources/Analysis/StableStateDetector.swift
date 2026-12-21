@@ -3,12 +3,15 @@ import Foundation
 public struct StableStateDetector: Sendable {
     public let minimumStableDuration: TimeInterval
     public let minimumCandidateDuration: TimeInterval
+    /// Slow drags and crossfades barely change between two frames, so they are measured over this window.
+    private let slowMotionWindow: TimeInterval = 0.1
+    /// Slow motion that lasts longer is an animated background, not a transition: the screen behind it is still captured.
+    private let maximumTransitionDuration: TimeInterval = 2
     private var motionAnalyzer = MotionAnalyzer()
     private let frameSelector = RepresentativeFrameSelector()
-    private var previousFrame: Frame?
-    private var anchorFrame: Frame?
-    private var driftReference: Frame?
-    private var driftWindowStart: TimeInterval?
+    /// Frames since the last fast motion, starting with the newest one that is at least `slowMotionWindow` old.
+    private var recentFrames: [Frame] = []
+    private var slowMotionStart: TimeInterval?
     private var stableStart: TimeInterval?
     private var bestFrame: Frame?
     private var bestScore: Float = -.infinity
@@ -21,93 +24,48 @@ public struct StableStateDetector: Sendable {
     }
 
     public mutating func consume(_ frame: Frame) -> StateCandidate? {
+        let previousFrame = recentFrames.last
         let sample = motionAnalyzer.sample(current: frame, previous: previousFrame)
-        var completed: StateCandidate?
         let isMoving = StabilityAnalyzer.isMoving(sample)
-
-        // While suppressing a slow continuous drift/crossfade, wait until cumulative drift stays genuinely settled
-        // for a full minimumStableDuration before allowing a new candidate to start.
-        if let reference = driftReference {
-            let drift = motionAnalyzer.drift(current: frame, anchor: reference)
-            if isMoving || StabilityAnalyzer.isDrifting(drift) {
-                driftReference = frame
-                driftWindowStart = frame.timestamp
-            } else if let windowStart = driftWindowStart,
-                      frame.timestamp - windowStart + 0.000_001 >= minimumStableDuration {
-                if drift.globalEnergy < 0.004 && drift.movingAreaRatio < 0.02 {
-                    driftReference = nil
-                    driftWindowStart = nil
-                    stableStart = windowStart
-                    anchorFrame = reference
-                    bestFrame = frame
-                    bestScore = frameSelector.score(frame: frame, motion: sample, secondsFromTransition: frame.timestamp - windowStart)
-                    bestStability = max(0, 1 - sample.globalEnergy)
-                    candidateConfirmed = true
-                } else {
-                    // Drift fell in the gap between strict settle and isDrifting: re-anchor to the current frame
-                    // so a subsequent truly static hold cannot stay trapped in suppression.
-                    driftReference = frame
-                    driftWindowStart = frame.timestamp
-                }
-            }
-            previousFrame = frame
-            return nil
+        if isMoving { recentFrames.removeAll(keepingCapacity: true) }
+        recentFrames.append(frame)
+        while recentFrames.count > 1, frame.timestamp - recentFrames[1].timestamp + 0.000_001 >= slowMotionWindow {
+            recentFrames.removeFirst()
         }
 
-        let isDrifting: Bool
-        if let anchorFrame, !isMoving {
-            isDrifting = StabilityAnalyzer.isDrifting(motionAnalyzer.drift(current: frame, anchor: anchorFrame))
-        } else {
-            isDrifting = false
+        if isMoving || isInTransition(frame) {
+            return finish(until: previousFrame?.timestamp ?? frame.timestamp)
         }
-
-        if isMoving || isDrifting {
-            // If drift broke an unconfirmed candidate (< minimumStableDuration), discard it as a slow transition/drag.
-            if isDrifting && !candidateConfirmed {
-                stableStart = nil
-                anchorFrame = nil
-                bestFrame = nil
-                bestScore = -.infinity
-                bestStability = 0
-                candidateConfirmed = false
-            } else {
-                completed = finish(until: previousFrame?.timestamp ?? frame.timestamp)
-            }
-            if isDrifting {
-                driftReference = frame
-                driftWindowStart = frame.timestamp
-            }
-        } else {
-            if stableStart == nil {
-                stableStart = frame.timestamp
-                anchorFrame = frame
-                bestFrame = frame
-                bestScore = -.infinity
-                bestStability = 0
-                candidateConfirmed = false
-            }
-            let start = stableStart ?? frame.timestamp
-            let score = frameSelector.score(frame: frame, motion: sample, secondsFromTransition: frame.timestamp - start)
-            if score > bestScore {
-                bestScore = score
-                bestFrame = frame
-                bestStability = max(0, 1 - sample.globalEnergy)
-            }
-            if frame.timestamp - start + 0.000_001 >= minimumStableDuration { candidateConfirmed = true }
+        if stableStart == nil { stableStart = frame.timestamp }
+        let start = stableStart ?? frame.timestamp
+        let score = frameSelector.score(frame: frame, motion: sample, secondsFromTransition: frame.timestamp - start)
+        if score > bestScore {
+            bestScore = score
+            bestFrame = frame
+            bestStability = max(0, 1 - sample.globalEnergy)
         }
+        if frame.timestamp - start + 0.000_001 >= minimumStableDuration { candidateConfirmed = true }
+        return nil
+    }
 
-        previousFrame = frame
-        return completed
+    private mutating func isInTransition(_ frame: Frame) -> Bool {
+        guard let reference = recentFrames.first,
+              StabilityAnalyzer.isSlowlyMoving(motionAnalyzer.drift(current: frame, anchor: reference)) else {
+            slowMotionStart = nil
+            return false
+        }
+        let start = slowMotionStart ?? frame.timestamp
+        slowMotionStart = start
+        return frame.timestamp - start < maximumTransitionDuration
     }
 
     public mutating func finish() -> StateCandidate? {
-        finish(until: previousFrame?.timestamp ?? 0)
+        finish(until: recentFrames.last?.timestamp ?? 0)
     }
 
     private mutating func finish(until end: TimeInterval) -> StateCandidate? {
         defer {
             stableStart = nil
-            anchorFrame = nil
             bestFrame = nil
             bestScore = -.infinity
             bestStability = 0
