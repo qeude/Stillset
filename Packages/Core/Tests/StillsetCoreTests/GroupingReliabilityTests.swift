@@ -248,26 +248,23 @@ struct GroupingReliabilityTests {
         var captured: [StateCandidate] = []
         for index in 0..<(3 * secondsPerPage * 60) {
             let time = Double(index) / 60
-            var luma = Data(count: 120 * 240)
-            for y in 0..<240 {
-                let value = animate(time, y, [40, 120, 200][index / (secondsPerPage * 60)])
-                for x in 0..<120 { luma[y * 120 + x] = value }
-            }
-            if let candidate = detector.consume(Frame(timestamp: time, width: 120, height: 240, luma: luma)) { captured.append(candidate) }
+            let page: UInt8 = [40, 120, 200][index / (secondsPerPage * 60)]
+            let luma = Data((0..<120).flatMap { y in [UInt8](repeating: animate(time, y, page), count: 60) })
+            if let candidate = detector.consume(Frame(timestamp: time, width: 60, height: 120, luma: luma)) { captured.append(candidate) }
         }
         if let final = detector.finish() { captured.append(final) }
-        return captured.map { $0.frame.luma[239 * 120] }
+        return captured.map { $0.frame.luma[119 * 60] }
     }
 
     @Test(arguments: [6.0, 15, 40]) func localizedSlowAnimationNeitherHidesNorRepeatsScreens(amplitude: Double) {
         // A banner over one sixth of the screen fades in and out every two seconds.
-        let pages = capturedPages(secondsPerPage: 2) { time, y, page in y < 40 ? UInt8(128 + amplitude * sin(time * .pi)) : page }
+        let pages = capturedPages(secondsPerPage: 2) { time, y, page in y < 20 ? UInt8(128 + amplitude * sin(time * .pi)) : page }
         #expect(pages == [40, 120, 200])
     }
 
     @Test func screensBehindAContinuousSlowAnimationAreCaptured() {
         // The background shifts slowly over the whole screen and never settles. Each page keeps its own 80-wide luma range.
-        let pages = capturedPages(secondsPerPage: 4) { time, y, page in UInt8(Double(page) + 30 * sin(time * .pi + Double(y) / 40)) }
+        let pages = capturedPages(secondsPerPage: 4) { time, y, page in UInt8(Double(page) + 30 * sin(time * .pi + Double(y) / 20)) }
         #expect(Set(pages.map { Int($0) / 80 }).count == 3)
     }
 
