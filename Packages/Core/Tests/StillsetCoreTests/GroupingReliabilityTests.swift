@@ -242,6 +242,50 @@ struct GroupingReliabilityTests {
         #expect(emitted.last?.frame.luma.first == 108)
     }
 
+    /// Shows three pages in turn, with `animate` drawn over them. Returns the captured luma values at the bottom-left pixel.
+    private func capturedPages(secondsPerPage: Int, animate: (_ time: Double, _ y: Int, _ page: UInt8) -> UInt8) -> [UInt8] {
+        var detector = StableStateDetector()
+        var captured: [StateCandidate] = []
+        for index in 0..<(3 * secondsPerPage * 60) {
+            let time = Double(index) / 60
+            let page: UInt8 = [40, 120, 200][index / (secondsPerPage * 60)]
+            let luma = Data((0..<120).flatMap { y in [UInt8](repeating: animate(time, y, page), count: 60) })
+            if let candidate = detector.consume(Frame(timestamp: time, width: 60, height: 120, luma: luma)) { captured.append(candidate) }
+        }
+        if let final = detector.finish() { captured.append(final) }
+        return captured.map { $0.frame.luma[119 * 60] }
+    }
+
+    @Test(arguments: [6.0, 15, 40]) func localizedSlowAnimationNeitherHidesNorRepeatsScreens(amplitude: Double) {
+        // A banner over one sixth of the screen fades in and out every two seconds.
+        let pages = capturedPages(secondsPerPage: 2) { time, y, page in y < 20 ? UInt8(128 + amplitude * sin(time * .pi)) : page }
+        #expect(pages == [40, 120, 200])
+    }
+
+    @Test func screensBehindAContinuousSlowAnimationAreCaptured() {
+        // The background shifts slowly over the whole screen and never settles. Each page keeps its own 80-wide luma range.
+        let pages = capturedPages(secondsPerPage: 4) { time, y, page in UInt8(Double(page) + 30 * sin(time * .pi + Double(y) / 20)) }
+        #expect(Set(pages.map { Int($0) / 80 }).count == 3)
+    }
+
+    @Test func longSlowMotionDoesNotExcuseTheNextTransition() {
+        var detector = StableStateDetector()
+        var captured: [StateCandidate] = []
+        for index in 0..<220 {
+            let luma: UInt8 = switch index {
+            case ..<150: UInt8(20 + index / 2) // 2.5 s slow change
+            case ..<180: UInt8(150 + (index - 150) * 2) // fast cut, then a 0.5 s slow transition
+            default: 210
+            }
+            let frame = Frame(timestamp: Double(index) / 60, width: 120, height: 180, luma: Data(repeating: luma, count: 120 * 180))
+            if let candidate = detector.consume(frame) { captured.append(candidate) }
+        }
+        if let final = detector.finish() { captured.append(final) }
+        // The transition runs from 2.5 s to 3 s; only the screen after it is a pause.
+        #expect(!captured.contains { (2.5..<3).contains($0.interval.lowerBound) })
+        #expect(captured.last?.frame.luma.first == 210)
+    }
+
     @Test func fastPNGPreservesDisplayP3ColorProfileAndDecodedSRGBColors() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

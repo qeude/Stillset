@@ -38,7 +38,7 @@ public struct CachedAnalysis: Sendable {
 public actor RecentAnalysisCache {
     public static let shared = RecentAnalysisCache()
     public static let schemaVersion = 2
-    public static let analysisVersion = 9
+    public static let analysisVersion = 10
 
     public struct Source: Sendable {
         fileprivate let url: URL
