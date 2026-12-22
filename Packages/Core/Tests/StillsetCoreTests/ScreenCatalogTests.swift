@@ -79,6 +79,17 @@ struct ScreenCatalogTests {
         #expect(Set(result.classifications.map(\.stateID)).count == 1)
     }
 
+    @Test func sharedCacheKeepsEvidenceForALongSession() async {
+        let cache = ScreenRecognitionCache()
+        let lines = (0..<30).map { ScreenVisionFallback.TextLine(text: "Line of text \($0)", box: .zero, confidence: 1) }
+        let digests = (0..<300).map { SHA256.hash(data: Data("\($0)".utf8)) }
+        for digest in digests {
+            await cache.insert(.init(comparisonPixels: [UInt8](repeating: 0, count: 32 * 64),
+                recognition: .init(title: "Page", pickerName: nil, lines: lines, pixels: [UInt8](repeating: 0, count: 128 * 256 * 4))), for: digest)
+        }
+        #expect(await cache.values(for: digests).count == 300)
+    }
+
     @Test func requestCancellationHandlesBothRegistrationOrdersExactlyOnce() {
         let enqueueImmediately: @Sendable (@escaping @Sendable () -> Void) -> Void = { $0() }
         let cancelBeforeInstall = RequestCancellation(enqueue: enqueueImmediately)

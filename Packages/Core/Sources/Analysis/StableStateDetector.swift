@@ -15,7 +15,7 @@ public struct StableStateDetector: Sendable {
     private var bestStability: Float = 0
     private var candidateConfirmed = false
 
-    public init(minimumStableDuration: TimeInterval = 0.16, minimumCandidateDuration: TimeInterval = 0.10) {
+    public init(minimumStableDuration: TimeInterval = 0.16, minimumCandidateDuration: TimeInterval = 0.04) {
         self.minimumStableDuration = minimumStableDuration
         self.minimumCandidateDuration = minimumCandidateDuration
     }

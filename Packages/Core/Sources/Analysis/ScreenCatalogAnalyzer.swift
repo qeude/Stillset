@@ -35,8 +35,9 @@ public struct ScreenCatalog: Sendable {
 
 actor ScreenRecognitionCache {
     static let shared = ScreenRecognitionCache()
-    private let maximumEntries = 128
-    private let maximumBytes = 16 * 1024 * 1024
+    // About 140 KB per screen: room for 450 captures before a session has to read screens again.
+    private let maximumEntries = 512
+    private let maximumBytes = 64 * 1024 * 1024
     private var values: [SHA256.Digest: ScreenCatalogAnalyzer.Evidence] = [:]
     private var order: [SHA256.Digest] = []
     private var byteCount = 0

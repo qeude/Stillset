@@ -188,33 +188,6 @@
       "width" : "128"
     }
   ],
-  "pngs" : [
-    {
-      "height" : 192,
-      "pixels" : "eedd135682d0bafc8f3f492ff898bcd06aadf86842d31472be14b8c124c750e5",
-      "width" : 128
-    },
-    {
-      "height" : 192,
-      "pixels" : "654af0dd918f6bb6a42decfa6960ad6bce73ffb34e944b9c7b8a71d1de4c01ea",
-      "width" : 128
-    },
-    {
-      "height" : 192,
-      "pixels" : "b53dd6438b62f4768821b816c065c5921241d9ca371cfdaf0f6c2afe8f4d5040",
-      "width" : 128
-    },
-    {
-      "height" : 192,
-      "pixels" : "513bc22c9dce55038255c96113af4906771132c03817f943784e05c3f02c2c36",
-      "width" : 128
-    },
-    {
-      "height" : 192,
-      "pixels" : "34ee9a8cb5db12ba3764e7673fb08a9b8f23a3171feb868575e3b8d21c416a8d",
-      "width" : 128
-    }
-  ],
   "states" : [
     {
       "end" : 0.40000000000000002,
