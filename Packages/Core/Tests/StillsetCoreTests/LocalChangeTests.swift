@@ -59,22 +59,34 @@ struct LocalChangeTests {
         #expect(Self.captures([(0.6, Self.still([(180, 60, 2, 80, 120)])), (1, Self.still([]))]).count == 1)
     }
 
+    /// A wide page: `page` turned on its side, which keeps the lines and boxes. x and y are swapped.
+    private static func widePage(_ boxes: [Box]) -> Data {
+        let tall = page(boxes)
+        var wide = Data(count: tall.count)
+        for y in 0..<height { for x in 0..<width { wide[x * height + y] = tall[y * width + x] } }
+        return wide
+    }
+
     @Test func theMousePointerIsNotAChangeButWhatItClicksIs() {
-        func pointer(_ x: Double, _ y: Double) -> Box { (Int(x), Int(y), 6, 9, 0) }
-        func move(_ from: (Double, Double), _ to: (Double, Double), start: Double, _ boxes: [Box]) -> (Double) -> Data {
-            { time in
-                let progress = 1 - pow(1 - min(1, (time - start) / 0.4), 3)
-                return Self.page(boxes + [pointer(from.0 + (to.0 - from.0) * progress, from.1 + (to.1 - from.1) * progress)])
-            }
+        func pointer(_ x: Double, _ y: Double) -> Box { (Int(x), Int(y), 6, 5, 0) }
+        let off = Self.switchOff, on = Self.switchOn
+        var detector = StableStateDetector(), starts: [TimeInterval] = []
+        for index in 0..<144 {
+            let time = Double(index) / 30
+            // Goes to the switch at 1 s, clicks at 2.4 s, leaves at 3.4 s.
+            let there = 1 - pow(1 - min(1, max(0, (time - 1) / 0.4)), 3), away = 1 - pow(1 - min(1, max(0, (time - 3.4) / 0.4)), 3)
+            let position = pointer(30 + 128 * there - 118 * away, 60 + 142 * there + 128 * away)
+            let luma = Self.widePage([time < 2.4 ? off : on, position])
+            starts += detector.consume(Frame(timestamp: time, width: Self.height, height: Self.width, luma: luma)).map(\.interval.lowerBound)
         }
-        let off = [Self.switchOff], on = [Self.switchOn]
-        let captured = Self.captures([
-            (1, Self.still(off + [pointer(30, 60)])),
-            (0.4, move((30, 60), (158, 202), start: 1, off)), (1, Self.still(off + [pointer(158, 202)])),
-            (1, Self.still(on + [pointer(158, 202)])),
-            (0.4, move((158, 202), (40, 330), start: 3.4, on)), (1, Self.still(on + [pointer(40, 330)]))
-        ])
-        #expect(captured.count == 2)
+        starts += detector.finish().map(\.interval.lowerBound)
+        #expect(starts.count == 2 && (2.4...2.6).contains(starts[1]), "\(starts)")
+    }
+
+    @Test func aKeyThatLightsUpDoesNotHideWhatItTypes() {
+        let letter: Box = (60, 120, 6, 6, 40), key: Box = (90, 330, 12, 14, 120)
+        #expect(Self.captures([(1, Self.still([])), (0.1, Self.still([key])), (0.1, Self.still([key, letter])), (1, Self.still([letter]))])
+            == [Self.page([]), Self.page([letter])])
     }
 
     @Test func typingIsCapturedOnceItIsDone() {

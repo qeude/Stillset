@@ -186,15 +186,15 @@ enum ScreenVisionFallback {
         }
 
         /// A switch, a checkmark or a badge differs while most of the text did not move.
-        /// Nil when the text moved too: a page that scrolled by a pixel differs everywhere, which says nothing about its state.
+        /// Nil when a mouse pointer could explain it, or when the text moved too: a page that scrolled by a pixel differs everywhere, which says nothing about its state.
         private func hasLocalChange(from other: Self) -> Bool? {
             guard let proxy, let otherProxy = other.proxy,
                   let changed = LocalChangeTracker.differences(proxy, otherProxy).map({ Set($0.map(\.cell)) }) else { return false }
             // The same brightness everywhere, but maybe another color, such as a heart that turns red.
             if changed.isEmpty { return Self.hasColorChange(pixels, other.pixels, width: 128, height: 256) }
             let cell = Double(LocalChangeTracker.cell), columns = LocalChangeTracker.cells(proxy.width)
-            // On a Mac, the mouse pointer rests in another place.
-            if proxy.width > proxy.height, LocalChangeTracker.pointers(Array(changed), columns: columns) == 2 { return false }
+            // In a window, either the mouse pointer rests elsewhere or a selection moved.
+            if proxy.width > proxy.height, LocalChangeTracker.areTwoPointers(Array(changed), columns: columns) { return nil }
             let width = Double(proxy.width), height = Double(proxy.height)
             let otherTexts = Set(other.lines.map { Self.contentText($0.text) })
             let shared = lines.filter { otherTexts.contains(Self.contentText($0.text)) }

@@ -198,7 +198,16 @@ final class ReliabilityFilm {
             var buffer: CVPixelBuffer?
             while Double(index) / 60 < end - 0.0001 {
                 if buffer == nil || step.isAnimated {
-                    CVPixelBufferPoolCreatePixelBuffer(nil, adaptor.pixelBufferPool!, &buffer)
+                    // The writer accepts frames faster than it encodes them, and would fill the memory.
+                    buffer = nil
+                    let limit = [kCVPixelBufferPoolAllocationThresholdKey: 12] as CFDictionary
+                    var status = kCVReturnWouldExceedAllocationThreshold
+                    while status == kCVReturnWouldExceedAllocationThreshold {
+                        status = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, adaptor.pixelBufferPool!, limit, &buffer)
+                        guard writer.status == .writing else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
+                        if status == kCVReturnWouldExceedAllocationThreshold { try await Task.sleep(for: .milliseconds(2)) }
+                    }
+                    guard status == kCVReturnSuccess else { throw CocoaError(.fileWriteUnknown) }
                     CVPixelBufferLockBaseAddress(buffer!, [])
                     let canvas = Canvas(size: CGSize(width: CGFloat(width) / scale, height: CGFloat(height) / scale), scale: scale,
                                         data: CVPixelBufferGetBaseAddress(buffer!), rowBytes: CVPixelBufferGetBytesPerRow(buffer!))

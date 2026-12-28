@@ -26,8 +26,11 @@ struct LocalChangeTracker: Sendable {
     private static let tickWindow: TimeInterval = 4
     private static let tickRest: TimeInterval = 2
     private static let maximumTicks = 3
-    /// Two pointers in a recording of a small window. They look larger over a simulated phone.
-    static let maximumPointerCells = 12
+    /// A pointer slows down, so it may enter its last cell this long after it left the others. It must be shorter than
+    /// `settleDuration`, or a click where the pointer rests would look like its arrival.
+    private static let pointerSlowdown: TimeInterval = 0.3
+    /// Two pointers in a recording of a small window.
+    private static let maximumPointerCells = 12
 
     private struct Cell: Sendable {
         var lastMotion = -TimeInterval.infinity
@@ -99,22 +102,23 @@ struct LocalChangeTracker: Sendable {
         return quiet > 0 ? .changed(quiet: quiet) : .changing
     }
 
-    /// True when only the mouse pointer moved: it crossed other cells, which look as before again. Typed text stays.
-    /// What the pointer clicked shows as a third place, or changes while the pointer rests.
+    /// True when only the mouse pointer moved: it left one place, covers another, and crossed cells that look as before.
+    /// What it clicked shows as a third place, or changes while the pointer rests. Phones have no pointer, and there
+    /// a key or a row that lights up under the finger would look like one.
     private func isPointer(_ changed: [Int], different: [Int]) -> Bool {
-        guard Self.pointers(changed, columns: columns, maximum: rows > columns ? 2 * Self.maximumPointerCells : Self.maximumPointerCells) != nil, let start = changed.map({ cells[$0].motionStart }).max() else { return false }
+        // The place it left may tick, after the pointer came, clicked and went.
+        guard columns > rows, [changed, different].contains(where: { Self.areTwoPointers($0, columns: columns) }),
+              let start = changed.map({ cells[$0].motionStart }).max() else { return false }
         let known = Set(different)
-        return cells.indices.contains { cells[$0].lastMotion >= start - 0.1 && !known.contains($0) && !isAnimated($0) }
+        return cells.indices.contains { cells[$0].lastMotion >= start - Self.pointerSlowdown && !known.contains($0) && !isAnimated($0) }
     }
 
-    /// How many separate places these cells form, or nil when a pointer that moved cannot explain them: it leaves
-    /// one place and covers another, and each is a few cells large.
-    static func pointers(_ cells: [Int], columns: Int, maximum: Int = maximumPointerCells) -> Int? {
-        guard cells.count <= maximum else { return nil }
+    /// True when these cells form exactly two places of a few cells.
+    static func areTwoPointers(_ cells: [Int], columns: Int) -> Bool {
+        guard cells.count <= maximumPointerCells else { return false }
         var remaining = Set(cells), places = 0
         while let first = remaining.popFirst() {
             places += 1
-            guard places <= 2 else { return nil }
             var queue = [first]
             while let cell = queue.popLast() {
                 for other in remaining where abs(other % columns - cell % columns) <= 1 && abs(other / columns - cell / columns) <= 1 {
@@ -123,7 +127,7 @@ struct LocalChangeTracker: Sendable {
                 }
             }
         }
-        return places
+        return places == 2
     }
 
     private func isAnimated(_ index: Int) -> Bool { cells[index].lastMotion - cells[index].motionStart >= Self.animationDuration }
