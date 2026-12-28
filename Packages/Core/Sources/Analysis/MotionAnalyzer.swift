@@ -5,6 +5,10 @@ public struct MotionAnalyzer: Sendable {
     private let activeRegionThreshold: Float = 0.012
     private var persistentMotionSeconds = [TimeInterval](repeating: 0, count: 36)
     private var dynamicRegions = Set<Int>()
+    /// How long each region has been still. An animation is over after `animationRest`.
+    private var restSeconds = [TimeInterval](repeating: 0, count: 36)
+    private let animationRest: TimeInterval = 1.5
+    private let pulseRest: TimeInterval = 0.5
     private var previousTimestamp: TimeInterval?
 
     public init() {}
@@ -41,17 +45,7 @@ public struct MotionAnalyzer: Sendable {
                         let region = regionY * gridSize + regionX
                         pixelCounts[region] = (maxX - minX) * (maxY - minY)
 
-                        var sum = 0
-                        for y in minY..<maxY {
-                            let row = y * width
-                            for x in minX..<maxX {
-                                let index = row + x
-                                let old = Int(before[index])
-                                let new = Int(after[index])
-                                sum += abs(old - new)
-                            }
-                        }
-                        energy[region] = Float(sum)
+                        energy[region] = Float(LumaKernels.absoluteDifference(before, after, width: width, x: minX..<maxX, y: minY..<maxY))
                     }
                 }
             }
@@ -67,14 +61,24 @@ public struct MotionAnalyzer: Sendable {
         }
         let rawMovingArea = Float(rawMovingCount) / Float(regionalEnergy.count)
 
-        // ponytail: ignore motion isolated to persistent regions; upgrade to a spatial mask when animated content spans more than 30% of the frame.
-        if rawMovingArea <= 0.30 {
+        for index in restSeconds.indices {
+            restSeconds[index] = regionalEnergy[index] >= activeRegionThreshold ? 0 : restSeconds[index] + delta
+            // A pulse rests briefly between two beats.
+            if restSeconds[index] >= (dynamicRegions.contains(index) ? animationRest : pulseRest) {
+                dynamicRegions.remove(index)
+                persistentMotionSeconds[index] = 0
+            }
+        }
+
+        // ponytail: ignore motion isolated to persistent regions; upgrade to a spatial mask when animated content spans more than half of the frame.
+        // A video in the page may cover more than 30%. Scrolling moves regions over most of the height, a video does not.
+        let movingRows = Set(regionalEnergy.indices.filter { regionalEnergy[$0] >= activeRegionThreshold }.map { $0 / gridSize })
+        let isLargeVideo = rawMovingArea > 0.30 && rawMovingArea <= 0.50 && movingRows.count <= gridSize / 2
+        if rawMovingArea <= 0.30 || isLargeVideo {
             for index in persistentMotionSeconds.indices {
                 if regionalEnergy[index] >= activeRegionThreshold {
                     persistentMotionSeconds[index] += delta
-                    if persistentMotionSeconds[index] >= 0.75 { dynamicRegions.insert(index) }
-                } else if !dynamicRegions.contains(index) {
-                    persistentMotionSeconds[index] = 0
+                    if persistentMotionSeconds[index] >= (isLargeVideo ? 1.25 : 0.75) { dynamicRegions.insert(index) }
                 }
             }
         }
@@ -120,15 +124,7 @@ public struct MotionAnalyzer: Sendable {
                         let maxX = ((regionX + 1) * width + gridSize - 1) / gridSize
                         let region = regionY * gridSize + regionX
                         pixelCounts[region] = (maxX - minX) * (maxY - minY)
-                        var sum = 0
-                        for y in minY..<maxY {
-                            let row = y * width
-                            for x in minX..<maxX {
-                                let index = row + x
-                                sum += abs(Int(before[index]) - Int(after[index]))
-                            }
-                        }
-                        energy[region] = Float(sum)
+                        energy[region] = Float(LumaKernels.absoluteDifference(before, after, width: width, x: minX..<maxX, y: minY..<maxY))
                     }
                 }
             }

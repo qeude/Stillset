@@ -5,6 +5,8 @@ public struct UIState: Identifiable, Sendable {
     public let interval: Range<TimeInterval>
     public let representativeTimestamp: TimeInterval
     public let stabilityScore: Float
+    /// Saves the export from decoding the frame again.
+    var original: OriginalFrame?
 
     public init(
         id: UUID = UUID(),

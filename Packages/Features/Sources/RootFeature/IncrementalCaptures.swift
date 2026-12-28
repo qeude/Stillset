@@ -37,15 +37,16 @@ actor IncrementalCaptures {
         guard acceptsStates else { throw CancellationError() }
         for state in states {
             buffered.append(state)
-            if admittedCount == 0 || buffered.count == 4 {
+            if pending == nil { startBufferedExport() }
+            while buffered.count >= 4 {
                 try await drain()
                 try Task.checkCancellation()
                 guard acceptsStates else { throw CancellationError() }
-                startBufferedExport()
             }
         }
     }
 
+    /// One export at a time takes everything buffered since the previous one started: at most four states.
     private func startBufferedExport() {
         let states = buffered
         buffered.removeAll(keepingCapacity: true)
@@ -69,16 +70,23 @@ actor IncrementalCaptures {
             } else {
                 _ = try await export(states, videoURL, folderURL, ordinal, callback)
             }
+            try Task.checkCancellation()
+            self.exportFinished()
         }
+    }
+
+    /// Runs inside the finished export, so whoever waits for that export already sees the next one.
+    /// A failed export stays pending: the next drain reports its error.
+    private func exportFinished() {
+        pending = nil
+        if !buffered.isEmpty { startBufferedExport() }
     }
 
     func finish() async throws -> [CapturedScreenshot] {
         acceptsStates = false
-        try await drain()
-        try Task.checkCancellation()
-        if !buffered.isEmpty {
-            startBufferedExport()
+        while pending != nil {
             try await drain()
+            try Task.checkCancellation()
         }
         // Stop queuing new prefetches and let any in-flight prefetch finish writing into ScreenRecognitionCache
         // before the catalog pass snapshots cached evidence (preventing duplicate OCR on the same files).
@@ -121,7 +129,7 @@ actor IncrementalCaptures {
         // Run up to 2 concurrent Vision OCR prefetch workers while PNGs stream out (globally capped at 2 by VisionConcurrencyGate).
         while acceptsPrefetch, prefetchTasks.count < 2, !prefetchQueue.isEmpty {
             let id = UUID()
-            prefetchTasks[id] = Task.detached(priority: .utility) { [weak self] in
+            prefetchTasks[id] = Task.detached(priority: .userInitiated) { [weak self] in
                 while let self, let nextURL = await self.nextPrefetchURL() {
                     guard !Task.isCancelled else { break }
                     await ScreenCatalogAnalyzer.prefetchEvidence(fileURL: nextURL)
@@ -146,7 +154,6 @@ actor IncrementalCaptures {
         try await withTaskCancellationHandler {
             try await pending.value
         } onCancel: { pending.cancel() }
-        self.pending = nil
     }
 
     private func commit(_ capture: CapturedScreenshot) async {

@@ -35,9 +35,9 @@ public struct ScreenCatalog: Sendable {
 
 actor ScreenRecognitionCache {
     static let shared = ScreenRecognitionCache()
-    // About 140 KB per screen: room for 450 captures before a session has to read screens again.
+    // About 140 KB per screen plus its compressed grayscale thumbnail, which depends on the content.
     private let maximumEntries = 512
-    private let maximumBytes = 64 * 1024 * 1024
+    private let maximumBytes = 128 * 1024 * 1024
     private var values: [SHA256.Digest: ScreenCatalogAnalyzer.Evidence] = [:]
     private var order: [SHA256.Digest] = []
     private var byteCount = 0
@@ -66,13 +66,13 @@ actor ScreenRecognitionCache {
     private static func estimatedSize(_ evidence: ScreenCatalogAnalyzer.Evidence) -> Int {
         let recognitionSize: Int
         if let recognition = evidence.recognition {
-            recognitionSize = recognition.pixels.count + (recognition.title?.utf8.count ?? 0)
+            recognitionSize = recognition.pixels.count + (recognition.proxy?.luma.count ?? 0) + (recognition.title?.utf8.count ?? 0)
                 + (recognition.pickerName?.utf8.count ?? 0)
                 + recognition.lines.reduce(0) { $0 + $1.rowPixels.count + $1.text.utf8.count + 128 }
         } else {
             recognitionSize = 0
         }
-        return evidence.comparisonPixels.count + recognitionSize
+        return evidence.comparisonPixels.count + (evidence.grayscale?.data.count ?? 0) + recognitionSize
     }
 }
 
@@ -91,6 +91,8 @@ public actor ScreenCatalogAnalyzer {
 
     struct Evidence: Sendable {
         let comparisonPixels: [UInt8]
+        /// The recognition thumbnail in gray, so micro-scroll checks do not decode the PNG again.
+        var grayscale: CompressedGrayscale? = nil
         let recognition: ScreenVisionFallback.Recognition?
         var recognitionFailure: DiagnosticFailure? = nil
     }
@@ -156,12 +158,13 @@ public actor ScreenCatalogAnalyzer {
             try Task.checkCancellation()
             let image = try thumbnail(data)
             let pixels = try comparisonPixels(image)
+            let gray = try? CompressedGrayscale(grayscale(image))
             do {
                 let recognition = try await recognize(data, image)
                 try Task.checkCancellation()
-                return Evidence(comparisonPixels: pixels, recognition: recognition)
+                return Evidence(comparisonPixels: pixels, grayscale: gray, recognition: recognition)
             } catch is CancellationError { throw CancellationError() }
-            catch { return Evidence(comparisonPixels: pixels, recognition: nil, recognitionFailure: .classify(error)) }
+            catch { return Evidence(comparisonPixels: pixels, grayscale: gray, recognition: nil, recognitionFailure: .classify(error)) }
         }
     }
 
@@ -430,16 +433,16 @@ public actor ScreenCatalogAnalyzer {
                     return (index, nil)
                 }
             }
-            // Keep at most 2 concurrent extractions total (1 here when preparedTask already occupies a slot).
+            // Keep 2 workers busy. VisionConcurrencyGate also counts prepared OCR, so extractions never exceed 2 in total.
             // Process in chunks of 8 inside work.perform to avoid paying a ProcessingLane cooldown on every single image.
             var uncachedReadings: [(Int, Evidence?)] = []
             uncachedReadings.reserveCapacity(uncachedOrder.count)
-            let workerLimit = preparedTask == nil ? 2 : 1
+            let workerLimit = 2
             for start in stride(from: 0, to: uncachedOrder.count, by: 8) {
                 try Task.checkCancellation()
                 let chunk = Array(uncachedOrder[start..<min(start + 8, uncachedOrder.count)])
                 let chunkResults = try await work.perform {
-                    if workerLimit == 1 || chunk.count <= 1 {
+                    if chunk.count <= 1 {
                         var out: [(Int, Evidence?)] = []
                         out.reserveCapacity(chunk.count)
                         for index in chunk {
@@ -487,6 +490,12 @@ public actor ScreenCatalogAnalyzer {
             var modelComparisons = 0
             var unresolved: [String: Int] = [:]
             var representatives: [Int] = []
+            let grayscaleImages = Dictionary(readings.compactMap { index, evidence in
+                evidence?.grayscale.map { (index, $0) }
+            }, uniquingKeysWith: { first, _ in first })
+            let grayscale: @Sendable (Int) throws -> Grayscale = { index in
+                try grayscaleImages[index]?.image() ?? Self.grayscale(fileURLs[index])
+            }
             // Nearest earlier representatives in distance order. `visionSame` means local evidence already proved the state.
             let candidates: @Sendable (Int, [Int]) async throws -> (ordered: [(candidate: Int, visionSame: Bool)], resolved: Int, reasons: [String]) = { index, known in
                 guard !known.isEmpty else { return ([], 0, []) }
@@ -521,7 +530,7 @@ public actor ScreenCatalogAnalyzer {
                                 try Task.checkCancellation()
                                 let microScrolled: Bool
                                 do {
-                                    microScrolled = try Self.sameAfterMicroScroll(fileURLs[index], fileURLs[previous])
+                                    microScrolled = try Self.sameAfterMicroScroll(grayscale(index), grayscale(previous))
                                 } catch is CancellationError {
                                     throw CancellationError()
                                 } catch {
@@ -724,7 +733,31 @@ public actor ScreenCatalogAnalyzer {
     /// True when every horizontal strip of the content area matches the other image after a vertical offset of a few pixels.
     /// A settling scroll moves content but not fixed chrome, so each strip picks its own offset. Any change larger than a block fails.
     nonisolated static func sameAfterMicroScroll(_ first: URL, _ second: URL) throws -> Bool {
-        let a = try grayscale(first), b = try grayscale(second)
+        try sameAfterMicroScroll(grayscale(first), grayscale(second))
+    }
+
+    typealias Grayscale = (pixels: [UInt8], width: Int, height: Int)
+
+    /// Every distinct capture keeps one of these until its recording is closed, so the pixels are stored compressed.
+    struct CompressedGrayscale: Sendable {
+        let data: Data
+        let width: Int
+        let height: Int
+
+        init(_ image: Grayscale) throws {
+            data = try (Data(image.pixels) as NSData).compressed(using: .lz4) as Data
+            width = image.width
+            height = image.height
+        }
+
+        func image() throws -> Grayscale {
+            let pixels = [UInt8](try (data as NSData).decompressed(using: .lz4) as Data)
+            guard pixels.count == width * height else { throw CocoaError(.coderInvalidValue) }
+            return (pixels, width, height)
+        }
+    }
+
+    nonisolated static func sameAfterMicroScroll(_ a: Grayscale, _ b: Grayscale) -> Bool {
         guard a.width == b.width, a.height == b.height else { return false }
         let width = a.width, height = a.height
         let strip = 64, reach = 8, margin = 8, block = 16
@@ -773,9 +806,12 @@ public actor ScreenCatalogAnalyzer {
         }
     }
 
-    private nonisolated static func grayscale(_ url: URL) throws -> (pixels: [UInt8], width: Int, height: Int) {
+    private nonisolated static func grayscale(_ url: URL) throws -> Grayscale {
         // Bounded to 800px so high-DPI phone screenshots match fast (~14x fewer pixels than 3000px) while keeping 400x800 fixtures exact.
-        let image = try boundedImage(Data(contentsOf: url), maxPixelSize: 800)
+        try grayscale(proxyImage(url))
+    }
+
+    private nonisolated static func grayscale(_ image: CGImage) throws -> Grayscale {
         let width = image.width, height = image.height
         var pixels = [UInt8](repeating: 0, count: width * height)
         try pixels.withUnsafeMutableBytes { bytes in
@@ -814,16 +850,20 @@ public actor ScreenCatalogAnalyzer {
     }
 
     nonisolated static func proxyImage(_ data: Data) throws -> CGImage {
-        try boundedImage(data, maxPixelSize: 800)
+        try boundedImage(data)
     }
 
     nonisolated static func modelImage(_ url: URL) throws -> CGImage {
-        try boundedImage(Data(contentsOf: url), maxPixelSize: 512)
+        try boundedImage(Data(contentsOf: url), maxPixelSize: 768)
     }
 
-    nonisolated static func boundedImage(_ data: Data, maxPixelSize: Int) throws -> CGImage {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+    /// Without a size, the image is large enough to read: 800 pixels for a phone, and more for a window, whose text is smaller.
+    nonisolated static func boundedImage(_ data: Data, maxPixelSize: Int? = nil) throws -> CGImage {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { throw CocoaError(.fileReadCorruptFile) }
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let isWide = (properties?[kCGImagePropertyPixelWidth] as? Int ?? 0) > (properties?[kCGImagePropertyPixelHeight] as? Int ?? 0)
+        let maxPixelSize = maxPixelSize ?? (isWide ? 1000 : 800)
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: maxPixelSize

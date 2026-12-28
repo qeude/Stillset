@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreVideo
 import Darwin
 import Foundation
 import ImageIO
@@ -134,46 +135,81 @@ public enum ScreenshotExporter {
         return try await withTaskCancellationHandler {
             var outputURLs: [URL] = []
             outputURLs.reserveCapacity(states.count)
-            let timescale = try await asset.loadTracks(withMediaType: .video).first?.load(.naturalTimeScale) ?? 600
+            let track = try await asset.loadTracks(withMediaType: .video).first
+            let timescale = try await track?.load(.naturalTimeScale) ?? 600
+            let extractor: FrameExtractor? = if let track { try await FrameExtractor(asset: asset, track: track) } else { nil }
+            let converter: FrameConverter? = if let track { try await FrameExtractor.plainFormat(of: track).map(FrameConverter.init) } else { nil }
             let times = states.map { extractionTime(for: $0.representativeTimestamp, timescale: timescale) }
             for start in stride(from: 0, to: states.count, by: 4) {
                 try Task.checkCancellation()
                 let indices = Array(start..<min(start + 4, states.count))
-                let decode: @Sendable () async throws -> [(Int, CGImage)] = {
+                let (events, continuation) = AsyncStream.makeStream(of: ExportEvent.self)
+                let decode: @Sendable () async throws -> Void = {
                     var remaining = indices
-                    var decoded: [(Int, CGImage)] = []
-                    let images = generator.withLock { $0.images(for: indices.map { times[$0] }) }
+                    // The analysis already decoded most frames. Taking the pixels releases them after this batch.
+                    var unverified: (index: Int, pixels: CVPixelBuffer)?
+                    for index in indices {
+                        guard let pixels = states[index].original?.take(), let converter else { continue }
+                        switch converter.isExact {
+                        case true?:
+                            guard let image = converter.image(from: pixels) else { continue }
+                            continuation.yield(.decoded(index, image))
+                            remaining.removeAll { $0 == index }
+                        case false?: continue
+                        case nil: unverified = unverified ?? (index, pixels)
+                        }
+                    }
+                    func publish(_ index: Int, _ image: CGImage) {
+                        continuation.yield(.decoded(index, image))
+                        remaining.removeAll { $0 == index }
+                        if let frame = unverified, frame.index == index { converter?.verify(frame.pixels, against: image) }
+                    }
+                    if let extractor, !remaining.isEmpty {
+                        try await withThrowingTaskGroup(of: (Int, CGImage?).self) { group in
+                            for index in remaining {
+                                group.addTask { (index, try await extractor.image(at: times[index])) }
+                            }
+                            for try await case let (index, image?) in group { publish(index, image) }
+                        }
+                    }
+                    guard !remaining.isEmpty else { return }
+                    let images = generator.withLock { $0.images(for: remaining.map { times[$0] }) }
                     for await result in images {
                         try Task.checkCancellation()
                         let image = try result.image
-                        guard let position = remaining.firstIndex(where: { CMTimeCompare(times[$0], result.requestedTime) == 0 }) else {
+                        guard let index = remaining.first(where: { CMTimeCompare(times[$0], result.requestedTime) == 0 }) else {
                             throw ScreenshotExportError.invalidImageSequence
                         }
-                        decoded.append((remaining.remove(at: position), image))
+                        publish(index, image)
                     }
                     try Task.checkCancellation()
                     guard remaining.isEmpty else { throw ScreenshotExportError.invalidImageSequence }
-                    return decoded
                 }
-                let decoded: [(Int, CGImage)]
-                if let work { decoded = try await work.perform(decode) }
-                else { decoded = try await decode() }
-                try await withThrowingTaskGroup(of: (Int, URL).self) { group in
-                    for (index, image) in decoded {
-                        let baseName = String(format: "%03d_%@", startingIndex + index + 1,
-                                              timestampName(states[index].representativeTimestamp))
-                        let destinationURL = nonconflictingURL(folder: folderURL, name: baseName)
-                        group.addTask {
-                            // Encode the up-to-4 batch PNGs concurrently across CPU cores (avoids serializing 4 heavy zlib encodes on 1 lane).
-                            try await encode(image, destinationURL)
-                            return (index, destinationURL)
-                        }
+                try await withThrowingTaskGroup(of: Void.self) { group in
+                    group.addTask {
+                        do {
+                            if let work { try await work.perform(decode) } else { try await decode() }
+                        } catch { continuation.yield(.failed(error)) }
                     }
+                    // Encoders run while the generator still decodes the rest of the batch.
                     var ready: [Int: URL] = [:]
                     var next = start
-                    while let (index, url) = try await group.next() {
+                    for await event in events {
                         try Task.checkCancellation()
-                        ready[index] = url
+                        switch event {
+                        case .failed(let error): throw error
+                        case let .decoded(index, image):
+                            let baseName = String(format: "%03d_%@", startingIndex + index + 1,
+                                                  timestampName(states[index].representativeTimestamp))
+                            let destinationURL = nonconflictingURL(folder: folderURL, name: baseName)
+                            group.addTask {
+                                do {
+                                    try await encode(image, destinationURL)
+                                    continuation.yield(.encoded(index, destinationURL))
+                                } catch { continuation.yield(.failed(error)) }
+                            }
+                        case let .encoded(index, url): ready[index] = url
+                        }
                         while let url = ready.removeValue(forKey: next) {
                             try Task.checkCancellation()
                             outputURLs.append(url)
@@ -182,7 +218,11 @@ public enum ScreenshotExporter {
                             try Task.checkCancellation()
                             next += 1
                         }
+                        if next == start + indices.count { break }
                     }
+                    // Cancellation ends the event stream early.
+                    try Task.checkCancellation()
+                    try await group.waitForAll()
                 }
             }
             try Task.checkCancellation()
@@ -199,7 +239,7 @@ public enum ScreenshotExporter {
     static func writePNG(_ image: CGImage, to url: URL) async throws {
         try Task.checkCancellation()
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            DispatchQueue.global(qos: .utility).async {
+            DispatchQueue.global(qos: .userInitiated).async {
                 if writeFastPNG(image, to: url) {
                     continuation.resume()
                     return
@@ -219,7 +259,7 @@ public enum ScreenshotExporter {
         try Task.checkCancellation()
     }
 
-    /// Writes a standard lossless 8-bit RGB PNG using zlib level 1 (Z_BEST_SPEED) and no row filtering (~4-5x faster than ImageIO).
+    /// Writes a standard lossless 8-bit RGB PNG using zlib level 1 (Z_BEST_SPEED) and no row filtering.
     static func writeFastPNG(_ image: CGImage, to url: URL) -> Bool {
         let width = image.width
         let height = image.height
@@ -278,43 +318,12 @@ public enum ScreenshotExporter {
         }
         guard rendered else { return false }
 
-        // Pack into PNG scanlines: 1 filter byte (0 = None) + 3 RGB bytes per pixel (25% smaller than RGBA for opaque video frames).
-        let scanlineWidth = 1 + width * 3
-        let rawCount = scanlineWidth * height
-        var raw = [UInt8](repeating: 0, count: rawCount)
-        rgba.withUnsafeBufferPointer { src in
-            raw.withUnsafeMutableBufferPointer { dst in
-                for y in 0..<height {
-                    let sRow = y * rgbaRowBytes
-                    let dRow = y * scanlineWidth
-                    dst[dRow] = 0 // Filter type: None
-                    var sIdx = sRow
-                    var dIdx = dRow + 1
-                    for _ in 0..<width {
-                        dst[dIdx] = src[sIdx]
-                        dst[dIdx + 1] = src[sIdx + 1]
-                        dst[dIdx + 2] = src[sIdx + 2]
-                        sIdx += 4
-                        dIdx += 3
-                    }
-                }
-            }
+        guard let compressed = rgba.withUnsafeBufferPointer({ compressedScanlines(rgba: $0, width: width, height: height) }) else {
+            return false
         }
-
-        // Compress with zlib level 1 (Z_BEST_SPEED).
-        var compressedBound = Int(compressBound(uLong(rawCount)))
-        var compressed = [UInt8](repeating: 0, count: compressedBound)
-        var destLen = uLongf(compressedBound)
-        let zStatus = raw.withUnsafeBufferPointer { src in
-            compressed.withUnsafeMutableBufferPointer { dst in
-                compress2(dst.baseAddress, &destLen, src.baseAddress, uLong(rawCount), Z_BEST_SPEED)
-            }
-        }
-        guard zStatus == Z_OK else { return false }
-        compressedBound = Int(destLen)
 
         var out = Data()
-        out.reserveCapacity(64 + compressedBound)
+        out.reserveCapacity(64 + compressed.count)
         out.append(contentsOf: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
 
         func appendChunk(_ type: [UInt8], _ payload: UnsafeRawBufferPointer) {
@@ -353,7 +362,7 @@ public enum ScreenshotExporter {
 
         // IDAT
         compressed.withUnsafeBytes { buf in
-            appendChunk([0x49, 0x44, 0x41, 0x54], UnsafeRawBufferPointer(rebasing: buf.prefix(compressedBound)))
+            appendChunk([0x49, 0x44, 0x41, 0x54], buf)
         }
 
         // IEND
@@ -365,6 +374,73 @@ public enum ScreenshotExporter {
         } catch {
             return false
         }
+    }
+
+    /// Packs RGBA rows into PNG scanlines and compresses horizontal bands on several cores.
+    /// Every band but the last ends on a byte boundary (Z_SYNC_FLUSH), so together they form one ordinary zlib stream.
+    /// The band count depends only on the image, which keeps the file bytes the same on every Mac.
+    private static func compressedScanlines(rgba: UnsafeBufferPointer<UInt8>, width: Int, height: Int) -> [UInt8]? {
+        // Filter byte (0 = None) + 3 RGB bytes per pixel: 25% smaller than RGBA for opaque video frames.
+        let scanlineWidth = 1 + width * 3
+        let bandCount = max(1, min(8, height, scanlineWidth * height / (1 << 20)))
+        let bands = Mutex([(bytes: [UInt8], adler: uLong, rawCount: Int)?](repeating: nil, count: bandCount))
+        nonisolated(unsafe) let source = rgba
+        DispatchQueue.concurrentPerform(iterations: bandCount) { band in
+            let rows = (band * height / bandCount)..<((band + 1) * height / bandCount)
+            let raw = [UInt8](unsafeUninitializedCapacity: scanlineWidth * rows.count) { destination, count in
+                var output = 0
+                for y in rows {
+                    destination[output] = 0
+                    output += 1
+                    var input = y * width * 4
+                    for _ in 0..<width {
+                        destination[output] = source[input]
+                        destination[output + 1] = source[input + 1]
+                        destination[output + 2] = source[input + 2]
+                        input += 4
+                        output += 3
+                    }
+                }
+                count = output
+            }
+            guard let bytes = deflated(raw, isLast: band == bandCount - 1) else { return }
+            let adler = adler32(1, raw, uInt(raw.count))
+            bands.withLock { $0[band] = (bytes, adler, raw.count) }
+        }
+        let completed = bands.withLock { $0 }.compactMap { $0 }
+        guard completed.count == bandCount else { return nil }
+        var stream: [UInt8] = [0x78, 0x01]
+        stream.reserveCapacity(6 + completed.reduce(0) { $0 + $1.bytes.count })
+        var adler: uLong = 1
+        for band in completed {
+            stream.append(contentsOf: band.bytes)
+            adler = adler32_combine(adler, band.adler, band.rawCount)
+        }
+        withUnsafeBytes(of: UInt32(adler).bigEndian) { stream.append(contentsOf: $0) }
+        return stream
+    }
+
+    /// Raw deflate, without the zlib header and checksum.
+    private static func deflated(_ raw: [UInt8], isLast: Bool) -> [UInt8]? {
+        var stream = z_stream()
+        guard deflateInit2_(&stream, Z_BEST_SPEED, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY,
+                            ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else { return nil }
+        defer { deflateEnd(&stream) }
+        // A sync flush adds an empty stored block after the bounded output.
+        let capacity = Int(deflateBound(&stream, uLong(raw.count))) + 16
+        var succeeded = false
+        let bytes = [UInt8](unsafeUninitializedCapacity: capacity) { destination, count in
+            raw.withUnsafeBufferPointer { source in
+                stream.next_in = UnsafeMutablePointer(mutating: source.baseAddress)
+                stream.avail_in = uInt(source.count)
+                stream.next_out = destination.baseAddress
+                stream.avail_out = uInt(capacity)
+                let status = deflate(&stream, isLast ? Z_FINISH : Z_SYNC_FLUSH)
+                succeeded = status == (isLast ? Z_STREAM_END : Z_OK) && stream.avail_in == 0 && stream.avail_out > 0
+            }
+            count = capacity - Int(stream.avail_out)
+        }
+        return succeeded ? bytes : nil
     }
 
     private static func timestampName(_ timestamp: TimeInterval) -> String {
@@ -406,6 +482,12 @@ public enum ScreenshotExporter {
             suffix += 1
         }
     }
+}
+
+private enum ExportEvent: Sendable {
+    case decoded(Int, CGImage)
+    case encoded(Int, URL)
+    case failed(Error)
 }
 
 public enum ScreenshotExportError: LocalizedError {

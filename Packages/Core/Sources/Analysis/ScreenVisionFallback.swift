@@ -75,8 +75,12 @@ enum ScreenVisionFallback {
         let lines: [TextLine]
         var titleConfidence: Float = 0
         var titleMidY: CGFloat = 0.85
+        /// False when the title is only the first text of the page, such as a greeting or a search field.
+        var isTitleProminent: Bool = true
         var pixels: [UInt8] = []
         var hasSheetOverlay: Bool = false
+        /// Luma at the size of the detector's proxy, so grouping sees the same small changes as the detection.
+        var proxy: Frame?
 
         /// Repeated short inset labels indicate a form whose empty/filled/error state needs image analysis.
         var looksLikeForm: Bool {
@@ -97,7 +101,8 @@ enum ScreenVisionFallback {
             if let pickerName { return pickerName }
             // A real page header sits in the top 25% of the screen; text lower down is usually artwork or body content.
             // A lowercase start is a clipped sentence of body text, not a header.
-            guard titleMidY >= 0.75, titleConfidence >= 0.85, let title, !title.isEmpty, title.count <= 60, title.first?.isLowercase != true,
+            // The heading of a dialog or a sheet was found by its position and brightness, so it may sit lower.
+            guard titleMidY >= 0.75 || hasSheetOverlay, isTitleProminent, titleConfidence >= 0.85, let title, !title.isEmpty, title.count <= 60, title.first?.isLowercase != true,
                   // A lone leading letter may be an icon read as text (a magnifier as "Q"), and only the image tells; leave it to the model.
                   title.split(separator: " ").first.map({ $0.count > 1 || $0.contains(where: \.isNumber) }) == true
             else { return nil }
@@ -137,6 +142,11 @@ enum ScreenVisionFallback {
             let sharedKeys = current.keys.filter { previous[$0] != nil }
             let shared = sharedKeys.count
             guard shared >= 3 else { return false }
+            // Menus and a sidebar stay in place while the section beside them changes.
+            if titleConfidence >= 0.85, other.titleConfidence >= 0.85, let title, let otherTitle = other.title, !hasSameTitle(as: other) {
+                let headings = [Self.normalized(title), Self.normalized(otherTitle)]
+                if sharedKeys.allSatisfy({ headings.contains($0) || abs(current[$0]! - previous[$0]!) < 0.005 }) { return false }
+            }
             let ratio = Double(shared) / Double(min(current.count, previous.count))
             if ratio >= 0.5 { return true }
             // A deeper scroll shares fewer lines (25%-50%), so require consistent vertical translation across shared lines.
@@ -175,8 +185,39 @@ enum ScreenVisionFallback {
             return "sameTitleInconclusive"
         }
 
+        /// A switch, a checkmark or a badge differs while most of the text did not move.
+        /// Nil when a mouse pointer could explain it, or when the text moved too: a page that scrolled by a pixel differs everywhere, which says nothing about its state.
+        private func hasLocalChange(from other: Self) -> Bool? {
+            guard let proxy, let otherProxy = other.proxy,
+                  let changed = LocalChangeTracker.differences(proxy, otherProxy).map({ Set($0.map(\.cell)) }) else { return false }
+            // The same brightness everywhere, but maybe another color, such as a heart that turns red.
+            if changed.isEmpty { return Self.hasColorChange(pixels, other.pixels, width: 128, height: 256) }
+            let cell = Double(LocalChangeTracker.cell), columns = LocalChangeTracker.cells(proxy.width)
+            // In a window, either the mouse pointer rests elsewhere or a selection moved.
+            if proxy.width > proxy.height, LocalChangeTracker.areTwoPointers(Array(changed), columns: columns) { return nil }
+            let width = Double(proxy.width), height = Double(proxy.height)
+            let otherTexts = Set(other.lines.map { Self.contentText($0.text) })
+            let shared = lines.filter { otherTexts.contains(Self.contentText($0.text)) }
+            let unchanged = shared.filter { line in
+                let rows = Int((1 - line.box.maxY) * height / cell)...Int((1 - line.box.minY) * height / cell)
+                let across = Int(line.box.minX * width / cell)...Int(line.box.maxX * width / cell)
+                return !rows.contains { row in across.contains { changed.contains(row * columns + $0) } }
+            }
+            return shared.count >= 3 && unchanged.count * 5 >= shared.count * 3 ? true : nil
+        }
+
         /// nil means ambiguous. Text agreement alone never authorizes grouping.
         func sameState(as other: Self) -> Bool? {
+            let verdict = agreement(with: other)
+            guard verdict != false else { return false }
+            switch hasLocalChange(from: other) {
+            case false?: return verdict
+            case true?: return false
+            case nil: return nil
+            }
+        }
+
+        private func agreement(with other: Self) -> Bool? {
             guard let title, let otherTitle = other.title, !lines.isEmpty, !other.lines.isEmpty else { return nil }
             let confident = titleConfidence >= 0.85 && other.titleConfidence >= 0.85
             if confident, Self.normalized(title) != Self.normalized(otherTitle) { return false }
@@ -248,6 +289,30 @@ enum ScreenVisionFallback {
                 guard let difference = differences.min(), difference <= 12 else { return nil }
             }
             return true
+        }
+
+        private static func hasColorChange(_ first: [UInt8], _ second: [UInt8], width: Int, height: Int) -> Bool {
+            guard first.count == width * height * 4, second.count == first.count else { return false }
+            let block = 4
+            return first.withUnsafeBufferPointer { p in
+                second.withUnsafeBufferPointer { q in
+                    for top in stride(from: 0, to: height, by: block) {
+                        for left in stride(from: 0, to: width, by: block) {
+                            var red = 0, blue = 0
+                            for y in top..<(top + block) {
+                                for x in left..<(left + block) {
+                                    let i = (y * width + x) * 4
+                                    let green = Int(p[i + 1]) - Int(q[i + 1])
+                                    red += Int(p[i]) - Int(q[i]) - green
+                                    blue += Int(p[i + 2]) - Int(q[i + 2]) - green
+                                }
+                            }
+                            if max(abs(red), abs(blue)) >= 32 * block * block { return true }
+                        }
+                    }
+                    return false
+                }
+            }
         }
 
         private static func contentText(_ text: String) -> String {
@@ -381,7 +446,7 @@ enum ScreenVisionFallback {
         let recognition: Recognition = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 // Vision waits on internal queues; keep synchronous work off Swift's cooperative executor.
-                DispatchQueue.global(qos: .utility).async {
+                DispatchQueue.global(qos: .userInitiated).async {
                     do {
                         guard !cancellation.isCancelled else { throw CancellationError() }
                         let request = VNRecognizeTextRequest()
@@ -400,12 +465,13 @@ enum ScreenVisionFallback {
                             let otherRow = Int($1.boundingBox.midY * 60)
                             return row == otherRow ? $0.boundingBox.minX < $1.boundingBox.minX : row > otherRow
                         }
+                        let isWide = image.width > image.height
                         let titles = lines.filter {
-                            $0.boundingBox.width >= 0.12
+                            $0.boundingBox.width >= (isWide ? 0.02 : 0.12)
                                 && ($0.topCandidates(1).first?.string.contains(where: \.isLetter) ?? false)
                                 && ($0.topCandidates(1).first?.string.count ?? 0) <= 80
                         }
-                        let page = titles.first { $0.boundingBox.midY >= 0.65 }
+                        let page = pageHeading(titles.map(\.boundingBox), isWide: isWide).map { titles[$0] }
                         // ponytail: centered, bright header over a dimmed page identifies common bottom sheets.
                         // Other overlay layouts need a broader labelled corpus before extending this heuristic.
                         let pageBrightness = page.map { brightness(image, $0.boundingBox) } ?? 255
@@ -447,9 +513,11 @@ enum ScreenVisionFallback {
                             lines: recognizedLines,
                             titleConfidence: title?.topCandidates(1).first?.confidence ?? 0,
                             titleMidY: title?.boundingBox.midY ?? 0.85,
+                            isTitleProminent: sheet != nil || title.map { isProminent($0.boundingBox, among: titles.map(\.boundingBox), isWide: isWide) } ?? false,
                             pixels: pixels(image, box: CGRect(x: 0, y: 0, width: 1,
                                 height: maxLineY), width: 128, height: 256),
-                            hasSheetOverlay: sheet != nil
+                            hasSheetOverlay: sheet != nil,
+                            proxy: proxy(image)
                         )
                         cancellation.finish()
                         continuation.resume(returning: recognition)
@@ -464,6 +532,43 @@ enum ScreenVisionFallback {
         }
         try Task.checkCancellation()
         return recognition
+    }
+
+    /// Index of the page heading among lines sorted from top to bottom, then from left to right.
+    static func pageHeading(_ boxes: [CGRect], isWide: Bool) -> Int? {
+        let heights = boxes.map(\.height).sorted()
+        if isWide {
+            // A window has menus and a sidebar at the top left. Its heading is the largest text.
+            // Among texts of about the same size, the highest one, so that the choice does not vary with the OCR.
+            guard let largest = boxes.filter({ $0.midY >= 0.5 }).map(\.height).max(), largest >= heights[heights.count / 2] * 1.25 else { return nil }
+            return boxes.indices.first { boxes[$0].midY >= 0.5 && boxes[$0].height >= largest * 0.85 }
+        }
+        guard let first = boxes.firstIndex(where: { $0.midY >= 0.65 }) else { return nil }
+        let top = boxes[first]
+        guard top.minX < 0.15, top.midX < 0.4 else { return first }
+        // The first line may be the back button, which names the previous page: the heading is centered beside it, or larger below it.
+        if let centered = boxes.indices.first(where: { abs(boxes[$0].midY - top.midY) < 0.012 && abs(boxes[$0].midX - 0.5) <= 0.08 }) { return centered }
+        return boxes.indices.first { boxes[$0].midY >= 0.75 && boxes[$0].midY < top.midY && boxes[$0].height >= top.height * 1.4 } ?? first
+    }
+
+    /// A heading is centered in the navigation bar, or clearly larger than the rest of the text.
+    static func isProminent(_ title: CGRect, among boxes: [CGRect], isWide: Bool) -> Bool {
+        if !isWide, abs(title.midX - 0.5) <= 0.1, title.midY >= 0.88 { return true }
+        let heights = boxes.map(\.height).sorted()
+        return title.height >= heights[heights.count / 2] * 1.2 && (isWide || title.height >= 0.024 && title.minX < 0.15)
+    }
+
+    private static func proxy(_ image: CGImage) -> Frame? {
+        let scale = min(1, 400 / Double(max(image.width, image.height)))
+        let width = max(1, Int(Double(image.width) * scale)), height = max(1, Int(Double(image.height) * scale))
+        var luma = Data(count: width * height)
+        let rendered = luma.withUnsafeMutableBytes { bytes in
+            guard let context = CGContext(data: bytes.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
+                                          space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0) else { return false }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        return rendered ? Frame(timestamp: 0, width: width, height: height, luma: luma) : nil
     }
 
     /// Vision reads a leading icon (a chevron, a close cross) as a one-character word or prefix symbol.
