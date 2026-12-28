@@ -1,3 +1,4 @@
+import CoreVideo
 import Foundation
 
 public struct Frame: Sendable {
@@ -9,6 +10,10 @@ public struct Frame: Sendable {
     public let previewWidth: Int?
     public let previewHeight: Int?
     public let previewRGBA: Data?
+    /// Mean Cb and Cr of each cell of `LocalChangeTracker`, when the recording provides them.
+    var chroma: [UInt8]?
+    /// The decoded pixels, until an export takes them.
+    var original: OriginalFrame?
 
     public init(
         timestamp: TimeInterval,
@@ -28,6 +33,22 @@ public struct Frame: Sendable {
         self.previewWidth = previewWidth
         self.previewHeight = previewHeight
         self.previewRGBA = previewRGBA
+    }
+}
+
+/// Decoded pixels at the recording's size, which nothing writes to. They are large, so the export that takes them
+/// also releases them.
+final class OriginalFrame: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pixels: CVPixelBuffer?
+
+    init(_ pixels: CVPixelBuffer) { self.pixels = pixels }
+
+    func take() -> CVPixelBuffer? {
+        lock.withLock {
+            defer { pixels = nil }
+            return pixels
+        }
     }
 }
 

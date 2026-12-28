@@ -64,9 +64,9 @@ struct AnalysisTests {
         ]
         var candidates: [StateCandidate] = []
         for (time, gray) in samples {
-            if let candidate = detector.consume(frame(time: time, color: (gray, gray, gray))) { candidates.append(candidate) }
+            candidates += detector.consume(frame(time: time, color: (gray, gray, gray)))
         }
-        if let final = detector.finish() { candidates.append(final) }
+        candidates += detector.finish()
 
         #expect(candidates.count == 3)
         let first = try #require(candidates.first)
@@ -80,7 +80,7 @@ struct AnalysisTests {
         var detector = StableStateDetector(minimumStableDuration: 0.12, minimumCandidateDuration: 0.04)
         _ = detector.consume(frame(time: 0, color: (30, 30, 30)))
         _ = detector.consume(frame(time: 0.06, color: (30, 30, 30)))
-        let emittedCandidate = detector.consume(frame(time: 0.10, color: (210, 210, 210)))
+        let emittedCandidate = detector.consume(frame(time: 0.10, color: (210, 210, 210))).first
         let candidate = try #require(emittedCandidate)
         #expect(candidate.interval.upperBound - candidate.interval.lowerBound < 0.12)
         #expect(!candidate.isConfirmed)
@@ -96,9 +96,9 @@ struct AnalysisTests {
             let offset = Int(stop * 180 + min(time - stop * cycle, 0.3) * 600)
             var luma = Data(count: 120 * 240)
             for y in 0..<240 { for x in 0..<120 { luma[y * 120 + x] = ((y + offset) / 9 + x / 11) % 3 == 0 ? 30 : 220 } }
-            if let candidate = detector.consume(Frame(timestamp: time, width: 120, height: 240, luma: luma)) { candidates.append(candidate) }
+            candidates += detector.consume(Frame(timestamp: time, width: 120, height: 240, luma: luma))
         }
-        if let final = detector.finish() { candidates.append(final) }
+        candidates += detector.finish()
         // The recording may end before the fifth stop reaches the minimum duration.
         #expect((4...5).contains(candidates.count))
     }
@@ -421,12 +421,12 @@ private actor RecordingCollector {
 
     func consume(_ frames: [Frame]) {
         for frame in frames {
-            if let candidate = detector.consume(frame) { candidates.append(candidate) }
+            candidates += detector.consume(frame)
         }
     }
 
     func finish() -> [StateCandidate] {
-        if let candidate = detector.finish() { candidates.append(candidate) }
+        candidates += detector.finish()
         return candidates
     }
 }

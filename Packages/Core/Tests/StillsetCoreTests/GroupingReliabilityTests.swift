@@ -138,27 +138,6 @@ struct GroupingReliabilityTests {
         #expect(ScreenVisionFallback.droppingLeadingIcon("Accueil") == "Accueil")
     }
 
-    @Test func textBatchEligibilityExcludesFormsSheetsAndSparseScreens() {
-        let regularLines = ["Rechercher", "SwiftUI", "Vision", "Metal"].enumerated().map { offset, text in
-            ScreenVisionFallback.TextLine(text: text, box: CGRect(x: 0.04, y: 0.85 - Double(offset) * 0.14, width: 0.5, height: 0.03), confidence: 1)
-        }
-        let regular = ScreenVisionFallback.Recognition(title: "Q Rechercher", pickerName: nil, lines: regularLines, titleConfidence: 1, hasSheetOverlay: false)
-        #expect(ScreenSemanticNamer.isTextBatchEligible(regular))
-
-        let sheet = ScreenVisionFallback.Recognition(title: "Kilométrage", pickerName: nil, lines: regularLines, titleConfidence: 1, hasSheetOverlay: true)
-        #expect(!ScreenSemanticNamer.isTextBatchEligible(sheet))
-
-        let sparse = ScreenVisionFallback.Recognition(title: nil, pickerName: nil, lines: Array(regularLines.prefix(2)), titleConfidence: 0)
-        #expect(!ScreenSemanticNamer.isTextBatchEligible(sparse))
-
-        let formLines = ["Marque", "Modèle", "Kilométrage"].enumerated().map { index, text in
-            ScreenVisionFallback.TextLine(text: text, box: CGRect(x: 0.08, y: 0.6 - Double(index) * 0.08, width: 0.3, height: 0.02), confidence: 1)
-        }
-        let form = ScreenVisionFallback.Recognition(title: "Simulation", pickerName: nil, lines: formLines, titleConfidence: 1)
-        #expect(!ScreenSemanticNamer.isTextBatchEligible(form))
-        #expect(!ScreenSemanticNamer.isTextBatchEligible(nil))
-    }
-
     @Test func slowContinuousDragDoesNotEmitMidTransitionCaptures() {
         var detector = StableStateDetector()
         let width = 120, height = 180
@@ -168,20 +147,20 @@ struct GroupingReliabilityTests {
         var emitted: [StateCandidate] = []
         // 1. Real static pause at brightness 30 (0.0s .. 0.30s)
         for i in 0..<18 {
-            if let c = detector.consume(makeFrame(time: Double(i) * (1.0 / 60.0), brightness: 30)) { emitted.append(c) }
+            emitted += detector.consume(makeFrame(time: Double(i) * (1.0 / 60.0), brightness: 30))
         }
         // 2. Slow continuous drag/transition: +2 luma per 60fps frame (below per-frame motion threshold of 0.012*255 = 3.06!)
         // Without anchor drift detection, this 0.5s slow drag would be misclassified as a stable screen!
         for i in 0..<30 {
             let t = 0.30 + Double(i) * (1.0 / 60.0)
             let b = UInt8(min(255, 30 + (i + 1) * 2))
-            if let c = detector.consume(makeFrame(time: t, brightness: b)) { emitted.append(c) }
+            emitted += detector.consume(makeFrame(time: t, brightness: b))
         }
         // 3. Second real static pause at brightness 150 (0.80s .. 1.10s)
         for i in 0..<18 {
-            if let c = detector.consume(makeFrame(time: 0.80 + Double(i) * (1.0 / 60.0), brightness: 150)) { emitted.append(c) }
+            emitted += detector.consume(makeFrame(time: 0.80 + Double(i) * (1.0 / 60.0), brightness: 150))
         }
-        if let final = detector.finish() { emitted.append(final) }
+        emitted += detector.finish()
         // Only the 2 real static screens should be emitted — zero mid-drag transition captures!
         #expect(emitted.count == 2)
     }
@@ -197,14 +176,14 @@ struct GroupingReliabilityTests {
         for i in 0..<120 {
             let t = Double(i) * (1.0 / 60.0)
             let b = UInt8(min(255, Int((Double(i) * 0.35).rounded())))
-            if let c = detector.consume(makeFrame(time: t, brightness: b)) { emitted.append(c) }
+            emitted += detector.consume(makeFrame(time: t, brightness: b))
         }
         // Then settle cleanly at brightness 200 for 0.35s (21 frames).
         for i in 0..<21 {
             let t = 2.0 + Double(i) * (1.0 / 60.0)
-            if let c = detector.consume(makeFrame(time: t, brightness: 200)) { emitted.append(c) }
+            emitted += detector.consume(makeFrame(time: t, brightness: 200))
         }
-        if let final = detector.finish() { emitted.append(final) }
+        emitted += detector.finish()
         // Must not emit repeated captures every ~0.18s during the ramp; only at most the initial transient + settled screen.
         #expect(emitted.count <= 2)
         #expect(emitted.last?.frame.luma.first == 200)
@@ -230,14 +209,14 @@ struct GroupingReliabilityTests {
         for i in 0..<25 {
             let t = Double(i) * (1.0 / 60.0)
             let b = UInt8(min(255, 40 + i * 2))
-            if let c = detector.consume(makeFrame(time: t, base: b)) { emitted.append(c) }
+            emitted += detector.consume(makeFrame(time: t, base: b))
         }
         // 2. Ramp stops at base=88, one grid cell shifts by +20 luma (108), then holds completely still for 0.50s (30 frames).
         for i in 0..<30 {
             let t = 25.0 / 60.0 + Double(i) * (1.0 / 60.0)
-            if let c = detector.consume(makeFrame(time: t, base: 88, patchTopLeft: 108)) { emitted.append(c) }
+            emitted += detector.consume(makeFrame(time: t, base: 88, patchTopLeft: 108))
         }
-        if let final = detector.finish() { emitted.append(final) }
+        emitted += detector.finish()
         // Must recover from drift suppression and capture the final settled screen.
         #expect(emitted.last?.frame.luma.first == 108)
     }
@@ -250,9 +229,9 @@ struct GroupingReliabilityTests {
             let time = Double(index) / 60
             let page: UInt8 = [40, 120, 200][index / (secondsPerPage * 60)]
             let luma = Data((0..<120).flatMap { y in [UInt8](repeating: animate(time, y, page), count: 60) })
-            if let candidate = detector.consume(Frame(timestamp: time, width: 60, height: 120, luma: luma)) { captured.append(candidate) }
+            captured += detector.consume(Frame(timestamp: time, width: 60, height: 120, luma: luma))
         }
-        if let final = detector.finish() { captured.append(final) }
+        captured += detector.finish()
         return captured.map { $0.frame.luma[119 * 60] }
     }
 
@@ -278,9 +257,9 @@ struct GroupingReliabilityTests {
             default: 210
             }
             let frame = Frame(timestamp: Double(index) / 60, width: 120, height: 180, luma: Data(repeating: luma, count: 120 * 180))
-            if let candidate = detector.consume(frame) { captured.append(candidate) }
+            captured += detector.consume(frame)
         }
-        if let final = detector.finish() { captured.append(final) }
+        captured += detector.finish()
         // The transition runs from 2.5 s to 3 s; only the screen after it is a pause.
         #expect(!captured.contains { (2.5..<3).contains($0.interval.lowerBound) })
         #expect(captured.last?.frame.luma.first == 210)

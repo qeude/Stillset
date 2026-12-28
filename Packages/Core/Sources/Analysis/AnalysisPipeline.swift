@@ -14,10 +14,15 @@ public enum AnalysisPipeline {
         let duration = try await VideoDecoder.decode(url: url, work: work, previewRequest: previewRequest, onFrames: { frames in
             let detected = try await work.perform { await accumulator.consume(frames) }
             if !detected.isEmpty { try await onDetectedScreens(detected) }
-            try await onAnalyzedFrames(frames)
+            // Callers may keep these frames, but not their large original pixels.
+            try await onAnalyzedFrames(frames.map { frame in
+                var frame = frame
+                frame.original = nil
+                return frame
+            })
         }, onProgress: onProgress, onPrepared: onPrepared)
-        let (states, finalState) = try await work.perform { await accumulator.finish() }
-        if let finalState { try await onDetectedScreens([finalState]) }
+        let (states, finalStates) = try await work.perform { await accumulator.finish() }
+        if !finalStates.isEmpty { try await onDetectedScreens(finalStates) }
         guard !states.isEmpty else { throw VideoAnalysisError.noStableStates }
         try await onProgress(AnalysisProgress(stage: .complete, fraction: 1, detail: String(localized: "\(states.count.formatted()) screenshots ready", bundle: .module)))
         try Task.checkCancellation()
@@ -32,24 +37,24 @@ private actor CandidateAccumulator {
     func consume(_ frames: [Frame]) -> [UIState] {
         let previousCount = states.count
         for frame in frames {
-            if let candidate = detector.consume(frame) { append(candidate) }
+            for candidate in detector.consume(frame) { append(candidate) }
         }
         return Array(states.dropFirst(previousCount))
     }
 
-    func finish() -> ([UIState], UIState?) {
-        let finalState = detector.finish().map { append($0) }
-        return (states, finalState)
+    func finish() -> (all: [UIState], final: [UIState]) {
+        let previousCount = states.count
+        for candidate in detector.finish() { append(candidate) }
+        return (states, Array(states.dropFirst(previousCount)))
     }
 
-    @discardableResult
-    private func append(_ candidate: StateCandidate) -> UIState {
-        let state = UIState(
+    private func append(_ candidate: StateCandidate) {
+        var state = UIState(
             interval: candidate.interval,
             representativeTimestamp: candidate.frame.timestamp,
             stabilityScore: candidate.stabilityScore
         )
+        state.original = candidate.frame.original
         states.append(state)
-        return state
     }
 }
