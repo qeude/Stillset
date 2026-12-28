@@ -37,7 +37,7 @@ swift test -c release --package-path Packages/Core \
 
 ## CI
 
-[The workflow](../.github/workflows/ci.yml) runs on pushes, pull requests and manual dispatch. It runs both package suites and compiles the app with signing disabled.
+[The workflow](../.github/workflows/ci.yml) runs on pushes to `main`, pull requests and manual dispatch. It runs both package suites and compiles the app with signing disabled. Tags are tested by the [release workflow](releasing.md).
 
 The `xcode-27` runner uses macOS 27 and is currently a public preview. `DEVELOPER_DIR` selects Xcode 27.0 explicitly. Runner availability and installed Xcode versions can change; consult [GitHub's runner image documentation](https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md) before updating the label or toolchain. `macos-latest` is not a substitute unless it provides both macOS 27 and the required SDK.
 
