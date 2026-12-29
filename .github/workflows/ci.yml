@@ -1,7 +1,9 @@
 name: CI
 
 on:
+  # Pull requests cover other branches, and release.yml tests tags.
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
